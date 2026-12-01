@@ -1992,6 +1992,12 @@ Owner: open · Status: in progress
       `risc0`, `openwrt`, `ibm` and `amd`. Read every value rustc reports for those keys, as
       `target_abi` now does, and cover the active and inactive cases.
       — claimed: Agapenordev, branch bugfix/r2.7-cargo-target-values
+- [ ] A workspace's program picker counts a window or game crate from every
+      `[target.…dependencies]` table, including another target's: on a non-Windows host a member
+      with a Windows-only `winit` is treated as windowed and tried before the console root or
+      other members. Read only the tables Cargo selects here, as `cargo_dependencies` does, and
+      cover the inactive and active cases.
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-window-crate-targets
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
