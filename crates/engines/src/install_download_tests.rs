@@ -220,6 +220,9 @@ fn other_download_failures_keep_their_reading() {
     let failed = download_error("https://example.invalid/engine.zip", ureq::Error::ConnectionFailed);
     assert_eq!(failed.code, ErrorCode::EngineMissing, "{failed:?}");
     assert!(failed.message.contains("Couldn't download"), "{failed:?}");
+    let slow = download_error("https://example.invalid/engine.zip", ureq::Error::Timeout(ureq::Timeout::RecvBody));
+    assert_eq!(slow.code, ErrorCode::TimedOut, "{slow:?}");
+    assert!(slow.message.contains("Couldn't download"), "{slow:?}");
 }
 
 /// Windows' manual proxy setting, as the registry keeps it (#1827).
