@@ -863,6 +863,7 @@ Owner: open · Status: todo
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
 - [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
       too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-engine-download
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
