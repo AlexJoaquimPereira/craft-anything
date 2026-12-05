@@ -921,6 +921,15 @@ mod program_tests {
         std::fs::write(d.path().join("gui").join("Cargo.toml"), gui(active)).unwrap();
         assert_eq!(cargo_programs(d.path()), ["viewer", "tool"], "this target's winit does");
     }
+
+    /// A negated `cfg` for a value this code knows is false here is active, so its window crate
+    /// counts; a value it couldn't read would leave the table out.
+    #[test]
+    fn a_negated_known_target_value_still_selects_its_table() {
+        let gui = "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n[target.'cfg(not(target_vendor = \"espressif\"))'.dependencies]\nwinit = \"0.30\"\n";
+        let expected = if cfg!(target_vendor = "espressif") { ["tool", "viewer"] } else { ["viewer", "tool"] };
+        assert_eq!(cargo_programs(workspace(gui).path()), expected, "the active table's winit counts");
+    }
 }
 
 fn uses_electron(app: &Path) -> bool {
