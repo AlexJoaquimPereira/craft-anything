@@ -1991,7 +1991,7 @@ Owner: open · Status: in progress
       `[target.x86_64-unknown-linux-gnueabi.dependencies]` is read as this build's, and a table
       for a target whose environment spelling the code can't rebuild (an x32 target's `gnux32`,
       Mac Catalyst's `macabi`) is left out. Match Cargo's exact `TARGET` from a build script
-      instead, and cover the exact and near-miss cases (review of #2604); commit `4de6903f`
+      instead, and cover the exact and near-miss cases (review of #2604); PR #2715
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-exact-target-triple
 - [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
