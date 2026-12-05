@@ -1996,7 +1996,7 @@ Owner: open · Status: in progress
       `[target.…dependencies]` table, including another target's: on a non-Windows host a member
       with a Windows-only `winit` is treated as windowed and tried before the console root or
       other members. Read only the tables Cargo selects here, as `cargo_dependencies` does, and
-      cover the inactive and active cases; commit `d26fd4ba`
+      cover the inactive and active cases; PR #2716
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-window-crate-targets
 - [ ] The program picker matches a dependency's declared name, not its `package = "…"` rename:
       `gui = { package = "winit" }` counts as installed in `cargo_dependencies` but not as a
