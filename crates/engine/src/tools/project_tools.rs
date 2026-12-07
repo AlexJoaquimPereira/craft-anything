@@ -873,6 +873,21 @@ mod tests {
         assert_eq!((known["usage_unreadable"].clone(), known["usage"]["cost_usd"].clone()), (json!(false), json!(2.5)), "{known}");
     }
 
+    /// CLI and MCP see the latest run's tally through project_show, so the line isn't app-only.
+    #[test]
+    fn a_projects_last_run_is_shown_to_cli_and_mcp() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        std::fs::write(
+            ws.root.join(USAGE_FILE),
+            br#"{"version":3,"input_tokens":17,"output_tokens":9,"last_run":{"turns":1,"input_tokens":17,"output_tokens":9,"tokens_incomplete":false,"cost_usd":0.25,"api_billed_usd":0.25,"priced":true,"unpriced":false}}"#,
+        )
+        .unwrap();
+        let e = Engine::new(crate::testing::session());
+        let show = e.call("project_show", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        assert_eq!((show["usage"]["last_run"]["turns"].as_u64(), show["usage"]["last_run"]["input_tokens"].as_u64()), (Some(1), Some(17)), "{show}");
+    }
+
     #[test]
     fn a_projects_asset_budget_is_read_and_set() {
         let d = tempfile::tempdir().unwrap();

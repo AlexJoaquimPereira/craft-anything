@@ -759,8 +759,7 @@ impl Worker {
         let saved = ProjectUsage::update(&clock.root, |u| {
             u.work_ms = u.work_ms.saturating_add(ms);
             if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
-                u.tokens_incomplete |= *tokens_unknown;
-                u.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+                u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
             }
         });
         if let Err(e) = saved {

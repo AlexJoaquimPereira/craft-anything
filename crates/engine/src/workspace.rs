@@ -613,8 +613,9 @@ pub struct AssetRecord {
 /// The list of generated assets, in the workspace folder.
 const ASSETS: &str = "assets.json";
 
-/// What a project's builds and questions have taken and used, every run together (`usage.json`).
-/// A rebuild turn and a question can add to it; everything else reads it.
+/// What a project's builds and questions have taken and used, every run together (`usage.json`),
+/// plus the latest build run's own tally for the Try again line. A rebuild turn and a question can
+/// add to the totals; everything else reads it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectUsage {
@@ -637,6 +638,67 @@ pub struct ProjectUsage {
     /// Counting started again after an unreadable record was set aside ([`ProjectUsage::reset`]),
     /// so the builds before then aren't in these figures.
     pub restarted: bool,
+    /// What the latest build run's turns used, kept in the project so the Try again line
+    /// survives an app restart. A question's own cost is not part of this run.
+    pub last_run: Option<RunUsage>,
+}
+
+/// What one build run's builder turns used, for the line beside Try again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunUsage {
+    /// Builder turns in the run.
+    pub turns: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// At least one turn didn't report tokens. The counts only include reported usage.
+    pub tokens_incomplete: bool,
+    /// Everything reported, in US dollars.
+    pub cost_usd: f64,
+    /// The part of `cost_usd` charged to an API key; the rest is an estimate.
+    pub api_billed_usd: f64,
+    /// Some turn reported a price.
+    pub priced: bool,
+    /// At least one turn didn't report a price, so this isn't the whole run's cost.
+    pub unpriced: bool,
+}
+
+impl RunUsage {
+    /// Add one builder turn's tokens and reported cost (a price that isn't a sensible number is
+    /// treated as unreported).
+    pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+        self.turns = self.turns.saturating_add(1);
+        self.tokens_incomplete |= tokens_unknown;
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        match cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(c) => {
+                self.cost_usd += c;
+                if !estimate {
+                    self.api_billed_usd += c;
+                }
+                self.priced = true;
+            }
+            None => self.unpriced = true,
+        }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// The shape the UI's existing total formatters understand.
+    pub fn as_project_usage(&self) -> ProjectUsage {
+        ProjectUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            tokens_incomplete: self.tokens_incomplete,
+            cost_usd: self.cost_usd,
+            api_billed_usd: self.api_billed_usd,
+            priced: self.priced,
+            ..ProjectUsage::default()
+        }
+    }
 }
 
 /// What a project's runs did, line by line; the run is its only writer.
@@ -649,9 +711,9 @@ pub const USAGE_FILE: &str = "usage.json";
 /// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
 pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
 /// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
-pub const USAGE_VERSION: u32 = 2;
+pub const USAGE_VERSION: u32 = 3;
 /// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
-const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2];
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3];
 const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -665,6 +727,14 @@ fn usage_v0_to_v1(doc: &mut Value) -> Result<(), String> {
 fn usage_v1_to_v2(doc: &mut Value) -> Result<(), String> {
     let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
     obj.entry("restarted").or_insert(Value::Bool(false));
+    Ok(())
+}
+
+/// Version 3 adds `last_run`, the latest build run's tally. A record from before it has no run to
+/// show, so the field starts empty and the Try again line simply has nothing to say.
+fn usage_v2_to_v3(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_run").or_insert(Value::Null);
     Ok(())
 }
 
@@ -840,6 +910,15 @@ impl ProjectUsage {
             }
             self.priced = true;
         }
+    }
+
+    /// One build turn: add it to the project totals and to the latest run, which is what Try again
+    /// shows. A question's cost goes through [`ProjectUsage::add_turn`] instead, so it never
+    /// changes the build run's line.
+    pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+        self.tokens_incomplete |= tokens_unknown;
+        self.add_turn(input, output, cost_usd, estimate);
+        self.last_run.get_or_insert_with(RunUsage::default).add_turn(input, output, tokens_unknown, cost_usd, estimate);
     }
 
     /// The part of the cost that is a coding agent's estimate rather than a key's charge.
@@ -2196,6 +2275,46 @@ mod tests {
         std::fs::write(dir.path().join(USAGE_FILE), r#"{"version": 99, "work_ms": 5}"#).unwrap();
         assert!(ProjectUsage::update(dir.path(), |u| u.work_ms = 0).is_err());
         assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().work_ms, 5, "read as far as it's known, never written over");
+    }
+
+    /// The latest run's tally is kept in usage.json, so the Try again line survives a restart; a
+    /// version 2 record has no run to show and comes forward with an empty one.
+    #[test]
+    fn a_usage_record_keeps_the_last_runs_tally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(USAGE_FILE),
+            br#"{"version":3,"input_tokens":17,"output_tokens":9,"last_run":{"turns":1,"input_tokens":17,"output_tokens":9,"tokens_incomplete":false,"cost_usd":0.25,"api_billed_usd":0.25,"priced":true,"unpriced":false}}"#,
+        )
+        .unwrap();
+        let v = serde_json::to_value(ProjectUsage::read(root).known().unwrap()).unwrap();
+        assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["input_tokens"].as_u64()), (Some(1), Some(17)), "{v}");
+
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":2,"work_ms":8,"restarted":true}"#).unwrap();
+        let upgraded = ProjectUsage::read(root).known().unwrap();
+        assert_eq!(upgraded.version, USAGE_VERSION);
+        assert!(upgraded.last_run.is_none(), "an older record has no run to show");
+        assert!(upgraded.restarted, "the version 2 field is kept");
+    }
+
+    /// A build turn is part of the latest run; a question's turn is only a project total.
+    #[test]
+    fn a_build_turn_updates_the_last_run_but_a_question_does_not() {
+        let mut u = ProjectUsage::default();
+        u.add_run_turn(10, 5, false, Some(0.4), false);
+        let run = u.last_run.as_ref().expect("the build turn starts a run");
+        assert_eq!((run.turns, run.tokens(), run.cost_usd), (1, 15, 0.4));
+
+        u.add_turn(100, 50, Some(1.0), false);
+        assert_eq!(u.last_run.as_ref().map(RunUsage::tokens), Some(15), "a question is not part of the build's line");
+        assert_eq!(u.tokens(), 165, "the project totals include both");
+
+        u.add_run_turn(2, 3, true, None, false);
+        let run = u.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (2, 20));
+        assert!(run.tokens_incomplete && run.unpriced, "the second turn's unknown use is said: {run:?}");
+        assert_eq!(run.as_project_usage().tokens(), 20);
     }
 
     /// An unreadable usage.json is unknown, never zeros, and a run doesn't write over it.

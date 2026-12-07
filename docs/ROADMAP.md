@@ -508,8 +508,10 @@ Every round spends the person's money or quota. One that can't do anything shoul
       the run's tokens, and a cost only where it can be attributed. The app adds up the run's
       `TurnDone` events (`usage::RunTally`) and shows a cost only when every turn reported its
       own; otherwise tokens only, saying why — PR #2236
-- [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
-      the CLI and MCP see each turn's `TurnDone` but no run total
+- [x] The Try again line is kept in memory only: after a restart the error card has no line, and
+      the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 3 keeps
+      `last_run`; build turns add to it, a question does not, a new attempt clears it, the app
+      reads it after a restart, and `project_show` exposes it
       — claimed: AlexJoaquimPereira, branch bugfix/r5.3-try-again-run-total
 - [ ] **decision** Whether a build gets a token or cost limit of its own, beyond rounds and that
       stop (#399): a model that changes code without ever running a build isn't caught by it.

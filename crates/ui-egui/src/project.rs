@@ -238,9 +238,18 @@ impl CraftApp {
         // Cleared even when the start fails, so an error card never shows an earlier run's use,
         // but not for a second start of a project already building, which is turned down.
         if !self.runs.is_running(&ws.root) && self.runs.position(&ws.root).is_none() {
-            self.last_run.remove(&ws.root);
+            self.clear_last_run(&ws.root);
         }
         self.runs.start(&self.hub, ws, opts)
+    }
+
+    /// Forget the last run's line here too, not only in usage.json, so a refused start cannot
+    /// show it before the next usage read.
+    fn clear_last_run(&mut self, root: &Path) {
+        self.last_run.remove(root);
+        if let Some(clock) = self.usage.get_mut(root) {
+            clock.saved.last_run = None;
+        }
     }
 
     /// `shown`: the person's message as the feed shows it (already in the app's feed), and the
@@ -1789,6 +1798,15 @@ fn needs_whole_feed(ui: &Ui) -> bool {
         || ctx.accesskit_node_builder(ui.unique_id(), |_| ()).is_some()
 }
 
+/// The Try again line: the live tally when this app saw the run, else the one saved with the
+/// project's usage so it survives a restart.
+fn last_run_words(app: &CraftApp, root: &Path) -> Option<String> {
+    app.last_run
+        .get(root)
+        .and_then(crate::usage::RunTally::words)
+        .or_else(|| app.usage.get(root).and_then(|clock| clock.saved.last_run.as_ref()).map(crate::usage::RunTally::from_saved).and_then(|tally| tally.words()))
+}
+
 /// Each item of the feed, in order. Answers and "Try again" are collected, to act on afterwards.
 fn draw_items(
     app: &mut CraftApp,
@@ -1890,7 +1908,7 @@ fn draw_items(
                                     ui.ctx().copy_text(cmd.to_string());
                                 }
                             });
-                            if let Some(words) = app.last_run.get(&ws.root).and_then(crate::usage::RunTally::words) {
+                            if let Some(words) = last_run_words(app, &ws.root) {
                                 ui.add(egui::Label::new(RichText::new(words).color(t.text_dim).size(theme::SMALL)).wrap());
                             }
                         }
@@ -3187,6 +3205,25 @@ mod tests {
             assert!(!app.asking.contains(&ws.root), "a delivered answer or completed run clears attention");
             app.runs.stop_all();
         }
+    }
+
+    /// The Try again line is read back from usage.json when this app didn't see the run (a restart).
+    #[test]
+    fn a_restart_shows_the_saved_last_runs_usage() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut run = RunUsage::default();
+        run.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(run)).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.usage.insert(ws.root.clone(), crate::usage::ProjectClock::load(&ws.root));
+        assert!(!app.last_run.contains_key(&ws.root), "this app did not see the run");
+        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+        app.clear_last_run(&ws.root);
+        assert!(last_run_words(&app, &ws.root).is_none(), "a new attempt forgets the saved line before it starts");
     }
 
     #[test]
