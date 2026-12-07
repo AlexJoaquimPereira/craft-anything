@@ -510,6 +510,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
       own; otherwise tokens only, saying why — PR #2236
 - [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
       the CLI and MCP see each turn's `TurnDone` but no run total
+      — claimed: AlexJoaquimPereira, branch bugfix/r5.3-try-again-run-total
 - [ ] **decision** Whether a build gets a token or cost limit of its own, beyond rounds and that
       stop (#399): a model that changes code without ever running a build isn't caught by it.
       One shape: price each builder turn before it runs, as asset calls already are
