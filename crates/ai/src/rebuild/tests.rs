@@ -1619,12 +1619,17 @@ fn needs_an_agent_app() {
     let d = tempfile::tempdir().unwrap();
     let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
     let ws = Workspace::create(d.path(), "x", "y", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    let mut previous = craft_anything_engine::workspace::RunUsage::default();
+    previous.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&root, |u| u.last_run = Some(previous)).unwrap();
     let dir = notes::notes_dir(&ws.inbox_dir());
     let left = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None };
     notes::hand_over(&dir, 1, "make it blue", Some(&left)).unwrap();
     let err = RebuildRun::start(&hub, ws, RunOptions::default()).err().unwrap();
     assert!(err.message.contains("coding agent"), "{}", err.message);
     assert!(dir.join("1.json").is_file(), "a run that can't start leaves an earlier run's notes waiting (#1620)");
+    assert!(ProjectUsage::read(&root).known().unwrap().last_run.is_none(), "a direct start that is refused doesn't show the last run's line");
 }
 
 /// A fork's own kind: recognised from its words, with its own stack and check.

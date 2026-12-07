@@ -75,15 +75,9 @@ impl RunSet {
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
         }
-        // A new attempt must not show the previous run's Try again line, even when it is refused
-        // before a builder turn. Clear only a readable record with one; a missing or unreadable
-        // usage.json is left alone.
-        if let Some(previous) = ProjectUsage::read(&ws.root).known()
-            && previous.last_run.is_some()
-            && let Err(e) = ProjectUsage::update(&ws.root, |u| u.last_run = None)
-        {
-            log::warn!("Couldn't clear the last run's usage in {}: {}", ws.root.display(), e.message);
-        }
+        // A new attempt must not show the previous run's Try again line, even when it is queued or
+        // refused before a builder turn. The same reset is in a direct `RebuildRun::start`.
+        clear_last_run(&ws.root);
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;

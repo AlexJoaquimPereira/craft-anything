@@ -321,9 +321,24 @@ impl AnswerSender {
     }
 }
 
+/// A new attempt must not show the previous run's Try again line. Clear only a readable record
+/// with one; a missing or unreadable usage.json is left alone. Both `RunSet::start` and a direct
+/// `RebuildRun::start` call this before they can refuse the attempt.
+fn clear_last_run(root: &Path) {
+    if let Some(previous) = ProjectUsage::read(root).known()
+        && previous.last_run.is_some()
+        && let Err(e) = ProjectUsage::update(root, |u| u.last_run = None)
+    {
+        log::warn!("Couldn't clear the last run's usage in {}: {}", root.display(), e.message);
+    }
+}
+
 impl RebuildRun {
     /// Start a run on a worker thread. Fails fast (before any work) when no coding agent is set up.
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
+        // The CLI and one-off callers come straight here, without a RunSet. Clear before any
+        // refusal, so a start that can't begin doesn't show the last run's line.
+        clear_last_run(&ws.root);
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
