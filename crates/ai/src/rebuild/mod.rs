@@ -432,7 +432,7 @@ impl RebuildRun {
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { root: root.clone(), since: Instant::now() }),
+            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -688,6 +688,9 @@ struct Worker {
 struct UsageClock {
     root: PathBuf,
     since: Instant,
+    /// This run has recorded a builder turn, so later turns add to its tally. Until then, the
+    /// first turn replaces any tally a failed reset left behind.
+    started: bool,
 }
 
 /// How often a long agent turn saves the time worked so far, so a crash loses little of it.
@@ -769,16 +772,24 @@ impl Worker {
     /// logged and the build carries on.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
+        let first_turn = matches!(turn, Some(AgentEvent::TurnDone { .. })) && !clock.started;
+        let clear_unstarted = turn.is_none() && !clock.started;
         let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         clock.since = Instant::now();
         let saved = ProjectUsage::update(&clock.root, |u| {
             u.work_ms = u.work_ms.saturating_add(ms);
             if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
-                u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
+                u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
+            } else if clear_unstarted {
+                // A reset that failed before the run must not leave an old line under this run
+                // when it ends without a builder turn.
+                u.last_run = None;
             }
         });
         if let Err(e) = saved {
             log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);
+        } else if first_turn {
+            clock.started = true;
         }
     }
 

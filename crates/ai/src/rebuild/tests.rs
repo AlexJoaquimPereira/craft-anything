@@ -3576,6 +3576,57 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
     }
 }
 
+/// The worker's first turn after a failed clear replaces the previous run's tally instead of
+/// appending to it; project totals still accumulate.
+#[test]
+fn a_workers_first_turn_replaces_the_previous_runs_tally() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| {
+        u.add_turn(100, 50, Some(1.0), false);
+        u.last_run = Some(stale);
+    })
+    .unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
+    worker.record_usage(Some(&AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(0.1),
+        cost_is_estimate: false,
+    }));
+
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    assert_eq!((run.turns, run.tokens()), (1, 9), "the first turn doesn't append to the old run");
+    assert_eq!(u.tokens(), 159, "project totals include the old and new turns");
+}
+
+/// A run with no builder turn doesn't leave a stale Try again line from an earlier run.
+#[test]
+fn a_worker_with_no_turns_drops_a_stale_last_run() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
+    worker.record_usage(None);
+
+    assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
+}
+
 #[cfg(unix)]
 #[test]
 fn console_study_keeps_two_real_observations_for_each_input() {

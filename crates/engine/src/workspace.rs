@@ -913,11 +913,15 @@ impl ProjectUsage {
     }
 
     /// One build turn: add it to the project totals and to the latest run, which is what Try again
-    /// shows. A question's cost goes through [`ProjectUsage::add_turn`] instead, so it never
-    /// changes the build run's line.
-    pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+    /// shows. `first_turn` replaces any earlier run's tally in this same update, so a failed reset
+    /// cannot make this run's turns append to the previous one. A question's cost goes through
+    /// [`ProjectUsage::add_turn`] instead, so it never changes the build run's line.
+    pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, first_turn: bool) {
         self.tokens_incomplete |= tokens_unknown;
         self.add_turn(input, output, cost_usd, estimate);
+        if first_turn {
+            self.last_run = Some(RunUsage::default());
+        }
         self.last_run.get_or_insert_with(RunUsage::default).add_turn(input, output, tokens_unknown, cost_usd, estimate);
     }
 
@@ -2302,7 +2306,7 @@ mod tests {
     #[test]
     fn a_build_turn_updates_the_last_run_but_a_question_does_not() {
         let mut u = ProjectUsage::default();
-        u.add_run_turn(10, 5, false, Some(0.4), false);
+        u.add_run_turn(10, 5, false, Some(0.4), false, true);
         let run = u.last_run.as_ref().expect("the build turn starts a run");
         assert_eq!((run.turns, run.tokens(), run.cost_usd), (1, 15, 0.4));
 
@@ -2310,11 +2314,19 @@ mod tests {
         assert_eq!(u.last_run.as_ref().map(RunUsage::tokens), Some(15), "a question is not part of the build's line");
         assert_eq!(u.tokens(), 165, "the project totals include both");
 
-        u.add_run_turn(2, 3, true, None, false);
+        u.add_run_turn(2, 3, true, None, false, false);
         let run = u.last_run.as_ref().unwrap();
         assert_eq!((run.turns, run.tokens()), (2, 20));
         assert!(run.tokens_incomplete && run.unpriced, "the second turn's unknown use is said: {run:?}");
         assert_eq!(run.as_project_usage().tokens(), 20);
+
+        let mut stale = ProjectUsage::default();
+        stale.add_turn(100, 50, Some(1.0), false);
+        stale.last_run = Some(RunUsage { turns: 3, input_tokens: 90, output_tokens: 30, ..RunUsage::default() });
+        stale.add_run_turn(7, 2, false, Some(0.1), false, true);
+        let run = stale.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (1, 9), "the first turn replaces the previous run's tally, not appends to it");
+        assert_eq!(stale.tokens(), 159, "project totals stay cumulative");
     }
 
     /// An unreadable usage.json is unknown, never zeros, and a run doesn't write over it.
