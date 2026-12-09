@@ -416,6 +416,22 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
     save_with_limit(root, feed, MAX_FEED_BYTES)
 }
 
+/// Report in the project's conversation that an approval was allowed once but "always for this
+/// project" couldn't be saved. Best effort: the one-time approval stands, and the person sees why
+/// it will be asked again.
+pub fn note_approval_not_saved(ws: &Workspace, error: &ToolError) {
+    let guidance = error.remediation.clone().unwrap_or_else(|| error.message.clone());
+    let mut feed = load_for_write(ws);
+    feed.push(FeedItem::Error {
+        message: "The action was allowed this time, but \"always for this project\" couldn't be saved.".into(),
+        remediation: Some(format!("It will be asked again next time. {guidance}")),
+        log: None,
+    });
+    if let Err(save_error) = save(&ws.root, &mut feed) {
+        log::warn!("Couldn't report an unsaved approval in {}'s conversation: {}", ws.root.display(), save_error.message);
+    }
+}
+
 fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result<(), ToolError> {
     if let Some(error) = &feed.not_loaded {
         return Err(error.clone());
@@ -541,26 +557,10 @@ pub(crate) fn record_submission(ws: &Workspace, request: &Request, shown: &str, 
     save(&ws.root, &mut feed)
 }
 
+/// Take the project's feed lock, creating the reserved inbox first. The returned file holds the
+/// lock; dropping it releases it.
 fn lock_feed(root: &Path) -> Result<std::fs::File, ToolError> {
-    let inbox = root.join("inbox");
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    // `inbox` was already reserved in older projects. Create only this record directory:
-    // a missing project root must remain missing, and a linked inbox must not be followed.
-    match directory.create(&inbox) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(ToolError::io(inbox.display(), error)),
-    }
-    let metadata = std::fs::symlink_metadata(&inbox).map_err(|error| ToolError::io(inbox.display(), error))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(ToolError::invalid("This project's inbox isn't a regular directory. Its conversation was not saved."));
-    }
+    crate::inbox::ensure_dir(root)?;
     let path = root.join(FEED_LOCK);
     let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
     let started = std::time::Instant::now();
@@ -710,6 +710,7 @@ mod tests {
         let mut loaded = load_for_write(&ws);
         loaded.push(FeedItem::Paused);
         let before = loaded.items.clone();
+        std::fs::remove_dir_all(ws.inbox_dir()).unwrap();
         std::fs::write(ws.inbox_dir(), b"An unexpected record").unwrap();
         assert!(super::save(&ws.root, &mut loaded).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);

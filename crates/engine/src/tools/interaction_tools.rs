@@ -1746,6 +1746,9 @@ enum Remember {
     Kind(ActionKind),
 }
 
+/// Ask the person about one action and return their answer. "Always for this project" is
+/// remembered in the project; if saving that fails, the one-time answer still stands and the feed
+/// says it wasn't remembered.
 fn wait_for_approval(
     inbox: &Inbox,
     ws: Option<&mut Workspace>,
@@ -1763,8 +1766,7 @@ fn wait_for_approval(
         Some(a) if a.allow == Some(true) => {
             if a.always
                 && let Some(w) = ws
-            {
-                let _ = w.set_person(|m| match remember {
+                && let Err(error) = w.set_person(|m| match remember {
                     Remember::Action(a) => {
                         if !m.allowed_actions.contains(&a) {
                             m.allowed_actions.push(a);
@@ -1773,7 +1775,9 @@ fn wait_for_approval(
                     Remember::Kind(k) => {
                         m.approvals.insert(k, Approval::Allow);
                     }
-                });
+                })
+            {
+                crate::feed::note_approval_not_saved(w, &error);
             }
             Verdict::Yes
         }
@@ -2101,8 +2105,8 @@ mod tests {
             "craft-anything-cli project-approvals-set --kind publish --mode allow",
             "python -c \"import json; d=json.load(open('craft.json'))\"",
             "echo '{}' > ../craft.json",
-            "rm craft.lock",
-            "echo x > craft.lock",
+            "rm inbox/craft.lock",
+            "echo x > inbox/craft.lock",
             &format!("echo yes > \"{inbox}/1.answer.json\""),
             // The shell joins quoted pieces, and the marker can be taken away first.
             "env -u CRAFT_ANYTHING_AGENT craft-anything-cli project-approv'als-set' --kind publish --mode allow",
@@ -2111,6 +2115,9 @@ mod tests {
             assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
             assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
         }
+        // A root craft.lock is the person's file now, not the save lock: editing it is an app
+        // change like any other, not a change to one of our records.
+        assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "rm craft.lock"})), ActionKind::Commands);
         assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "cat package.json"})), ActionKind::Commands);
     }
 
@@ -2124,6 +2131,7 @@ mod tests {
             "head -c 100 craft.json".to_string(),
             "cat feed.json".into(),
             "cat craft.lock".into(),
+            "cat inbox/craft.lock".into(),
             "grep -n \"routes\" craft.json".into(),
             "grep '>' craft.json".into(),
             "cat craft.json | jq '.approvals' | head -n 20".into(),
@@ -2157,6 +2165,7 @@ mod tests {
             "cat x | tee craft.json".into(),
             "cat craft.json && rm feed.json".into(),
             "cat craft.json; truncate -s 0 feed.json".into(),
+            "rm inbox/craft.lock".into(),
             "cat craft.json & rm x".into(),
             "cat craft.json\nrm craft.json".into(),
             "cat $(echo craft.json)".into(),
@@ -2490,6 +2499,45 @@ mod tests {
         e2.session().settings.auto_mode = false;
         let err = e2.call("core_person_ask", json!({"question": "Blue or red?"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
         assert!(err.remediation.unwrap_or_default().contains("sensible choice"));
+    }
+
+    /// A failed "always for this project" save keeps the one-time approval but says in the feed
+    /// that the choice wasn't remembered; it is not silently discarded.
+    #[test]
+    fn a_busy_manifest_reports_an_unsaved_always_approval_and_keeps_the_one_time_yes() {
+        let (_d, mut w) = ws();
+        let e = std::sync::Arc::new(crate::Engine::new(crate::testing::session()));
+        w.set_person(|m| {
+            m.approvals.insert(ActionKind::Publish, Approval::Ask);
+        })
+        .unwrap();
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        let held = craft_anything_platform::fs::open_lock_file(&w.root.join(crate::workspace::MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let inbox = Inbox::new(w.inbox_dir());
+        let answerer = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(r) = inbox.pending().first() {
+                    inbox.answer(&r.id, &crate::inbox::Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no request arrived");
+        });
+        let out =
+            e.call("core_action_approve", json!({"tool_name": "Bash", "input": {"command": "git push"}}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap();
+        answerer.join().unwrap();
+        drop(held);
+        assert_eq!(out.to_json()["result"]["behavior"], "allow", "the one-time approval stands");
+        let reopened = Workspace::open(&w.root).unwrap();
+        assert_eq!(reopened.manifest.approvals.get(&ActionKind::Publish), Some(&Approval::Ask), "nothing was saved");
+        let feed = crate::feed::load(&w);
+        assert!(
+            feed.iter().any(|item| matches!(item, crate::feed::FeedItem::Error { message, remediation: Some(r), .. }
+                if message.contains("always for this project") && r.contains("asked again"))),
+            "{feed:?}"
+        );
     }
 
     #[test]

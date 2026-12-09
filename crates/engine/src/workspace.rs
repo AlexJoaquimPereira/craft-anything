@@ -4,13 +4,12 @@
 //! ```text
 //! <projects>/<slug>/
 //!   craft.json           the manifest (request, target, status, history)
-//!   craft.lock           the lock a save holds while it rereads and writes the manifest
 //!   investigation.cany/  evidence, memory and journal (a regular project)
 //!   capture/             what we recorded from the target (screenshots, blueprint)
 //!   reference/           pictures of the original the person added (the look to match)
 //!   app/                 the generated project (its own git repository)
 //!   checks/              comparisons of the build against the target, one folder per round
-//!   inbox/               questions and approvals waiting for the person
+//!   inbox/               the save lock, questions and approvals waiting for the person
 //!   build-activity.log   what the runs did, line by line (with .old.log, the one before it)
 //! ```
 //!
@@ -35,8 +34,9 @@ pub mod progress;
 pub const MANIFEST: &str = "craft.json";
 
 /// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
-/// process can't land between them and be lost.
-pub const MANIFEST_LOCK: &str = "craft.lock";
+/// process can't land between them and be lost. It lives inside the project's reserved inbox, not
+/// at the root, so a file the person already has named `craft.lock` is never opened or changed.
+pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
 /// How long a save waits for [`MANIFEST_LOCK`] before saying the project is busy.
 const MANIFEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How often a waiting save asks for [`MANIFEST_LOCK`] again.
@@ -874,6 +874,7 @@ pub struct Workspace {
 /// Take [`MANIFEST_LOCK`], waiting a moment for another save. The returned file holds the lock;
 /// dropping it releases it. Every caller keeps it from reading the manifest to writing it.
 fn lock_manifest(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
     let path = root.join(MANIFEST_LOCK);
     let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
     let started = std::time::Instant::now();
@@ -1377,7 +1378,6 @@ pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
 /// mustn't already have any of them.
 pub const OWN_NAMES: &[&str] = &[
     MANIFEST,
-    MANIFEST_LOCK,
     GHIDRA_STOPPED,
     GHIDRA_STOP_LOCK,
     crate::feed::FEED_FILE,
@@ -2981,7 +2981,7 @@ mod tests {
         for own in ["craft.json", MANIFEST_LOCK, "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock", "craft.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -3181,6 +3181,62 @@ mod tests {
         assert_eq!(std::fs::read(mine.join("feed.lock")).unwrap(), personal_lock, "ordinary deletion preserves the app's root lock");
         assert!(!mine.join(MANIFEST).exists() && !mine.join("inbox").exists() && !mine.join(AGENT_SESSION_FILE).exists());
         assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
+    }
+
+    /// A `craft.lock` a person already had at the project root is their app file, not our lock:
+    /// saving uses the inbox lock, and duplicating and deleting a project leave their file or
+    /// folder (and its permissions) alone.
+    #[test]
+    fn a_legacy_root_craft_lock_is_the_persons_file() {
+        fn file(root: &Path) {
+            std::fs::write(root.join("craft.lock"), b"the person's file").unwrap();
+        }
+        fn directory(root: &Path) {
+            std::fs::create_dir(root.join("craft.lock")).unwrap();
+            std::fs::write(root.join("craft.lock/keep.txt"), b"keep").unwrap();
+        }
+        fn check_file(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock")).unwrap(), b"the person's file");
+        }
+        fn check_directory(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock/keep.txt")).unwrap(), b"keep");
+        }
+        let d = tempfile::tempdir().unwrap();
+        type Shape = (&'static str, fn(&Path), fn(&Path));
+        let shapes: [Shape; 2] = [("file", file, check_file), ("folder", directory, check_directory)];
+        for (name, make, check) in shapes {
+            let root = d.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+            make(&root);
+            let mut ws = Workspace::create_at(&root, name, "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+            let before = std::fs::metadata(root.join("craft.lock")).unwrap();
+            ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+            ws.save().unwrap();
+            let after = std::fs::metadata(root.join("craft.lock")).unwrap();
+            check(&root);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(before.permissions().mode() & 0o777, after.permissions().mode() & 0o777, "{name}: permissions unchanged");
+                assert_eq!(
+                    std::fs::metadata(ws.root.join(MANIFEST_LOCK)).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}: the lock is owner-only on Unix"
+                );
+            }
+            assert!(ws.root.join(MANIFEST_LOCK).is_file(), "{name}: the save lock is in the inbox");
+            assert!(!ws.is_own_record(&root.join("craft.lock")), "{name}: the root file is the person's");
+
+            let copy = ws.duplicate(&format!("{name} copy")).unwrap();
+            check(&copy.app_dir());
+            assert!(copy.root.join(MANIFEST_LOCK).is_file(), "{name}: the copy has its own lock");
+            check(&root);
+
+            ws.delete().unwrap();
+            check(&root);
+            assert!(!root.join(MANIFEST).exists() && !root.join("inbox").exists(), "{name}: the records are gone");
+        }
     }
 
     #[test]

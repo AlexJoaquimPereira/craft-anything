@@ -169,18 +169,21 @@ Projection notices are translated by the UI before literal question and reply va
 inserted; CLI and MCP keep their English wording. They are not written back into the conversation. UI reply writes also run on a
 worker; a failed submission keeps the typed draft.
 
-Every save of `<project>/craft.json` holds the permanent owner-only regular
-`<project>/craft.lock` from its reread of the file to its write, so no other save that takes the
-lock can land between them. A save that cannot take the lock within two seconds reports that
-another writer is saving the project and writes nothing. The lock is a leaf: no feed or request
-lock is taken while it is held. Saving does not remove the lock file; copies exclude it and
-ordinary deletion removes it with the other records. A project made before this lock gets it on
-its next save; a folder that already has a file of that name is refused the same way as one
-holding another of Craft Anything's records. Stable lock identity is guaranteed during normal
-saves only; coordinating concurrent project deletion, recreation and copying with these
-identities remains the separate project-lifecycle change.
+Every save of `<project>/craft.json` holds `<project>/inbox/craft.lock` from its reread of the
+file to its write, so no other save that takes the lock can land between them. The lock is
+owner-only on Unix; on Windows it inherits the permissions of the inbox it lives in. A save that
+cannot take the lock within two seconds reports that another writer is saving the project and
+writes nothing. The lock is a leaf: no feed or request lock is taken while it is held. It lives
+inside the project's already-reserved `inbox/`, not at the root, so a save never opens or locks a
+file the person already has named `craft.lock` (a copy still carries it as app content); an
+existing project gets the inbox and the lock on its next save. Saving does not remove the lock file; copies exclude the inbox and
+ordinary deletion removes it with the other records, while a root-level `craft.lock` stays the
+person's file. Stable lock identity is guaranteed during normal saves only; coordinating
+concurrent project deletion, recreation and copying with these identities remains the separate
+project-lifecycle change.
 
-Every feed save holds the permanent owner-only regular `<project>/inbox/feed.lock`, rereads the
+Every feed save holds the permanent regular `<project>/inbox/feed.lock` (owner-only on Unix; on
+Windows it inherits the inbox's permissions), rereads the
 latest feed, and keeps receipt-bound replies saved by other request writers. Lock ordering is
 request then feed; saving never takes a request lock. Competing submitters or feed writers
 report a busy error after two seconds. An absent inbox is created only under an existing
