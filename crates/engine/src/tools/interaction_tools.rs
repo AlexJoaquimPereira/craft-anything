@@ -769,15 +769,16 @@ fn names_controls(c: &str) -> bool {
     ["approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
 }
 
-/// The records a shell command is judged by name for: the manifest (where the approvals are kept)
-/// and the feed. The inbox is judged by its path ([`reaches_inbox`]).
-const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::feed::FEED_FILE];
+/// The records a shell command is judged by name for: the manifest (where the approvals are kept),
+/// its lock (whose identity every save depends on) and the feed. The inbox is judged by its path
+/// ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::workspace::MANIFEST_LOCK, crate::feed::FEED_FILE];
 
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
-/// project's manifest, its feed or its inbox (where answers are written). Read with quotes and
-/// escapes taken out, as the shell joins `craft."json"`. A command that reaches them without naming
-/// them (a script that builds the path) isn't caught: with commands allowed, the builder is trusted
-/// that far.
+/// project's manifest, the lock every save of it holds, its feed or its inbox (where answers are
+/// written). Read with quotes and escapes taken out, as the shell joins `craft."json"`. A command
+/// that reaches them without naming them (a script that builds the path) isn't caught: with
+/// commands allowed, the builder is trusted that far.
 fn names_records(c: &str, ws: Option<&Workspace>) -> bool {
     // Names, with every escape out; a path, with only the quotes out, as its backslashes are
     // separators on Windows (`C:\p\in'box'\x` is `C:\p\inbox\x`).
@@ -2100,6 +2101,8 @@ mod tests {
             "craft-anything-cli project-approvals-set --kind publish --mode allow",
             "python -c \"import json; d=json.load(open('craft.json'))\"",
             "echo '{}' > ../craft.json",
+            "rm craft.lock",
+            "echo x > craft.lock",
             &format!("echo yes > \"{inbox}/1.answer.json\""),
             // The shell joins quoted pieces, and the marker can be taken away first.
             "env -u CRAFT_ANYTHING_AGENT craft-anything-cli project-approv'als-set' --kind publish --mode allow",
@@ -2120,6 +2123,7 @@ mod tests {
         let allowed = [
             "head -c 100 craft.json".to_string(),
             "cat feed.json".into(),
+            "cat craft.lock".into(),
             "grep -n \"routes\" craft.json".into(),
             "grep '>' craft.json".into(),
             "cat craft.json | jq '.approvals' | head -n 20".into(),
