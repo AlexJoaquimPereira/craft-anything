@@ -2076,6 +2076,7 @@ Owner: maintainers · Status: in progress
       and then writes it, and a save from another process between the two is lost: an agent
       lowering the asset budget could replace a still lower one the person saved in that moment.
       Every writer takes one project file lock for the read and the write (review of #2773)
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.8-craft-json-lock
 
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
