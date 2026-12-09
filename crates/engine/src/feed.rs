@@ -416,22 +416,59 @@ pub fn save(root: &Path, feed: &mut LoadedFeed) -> Result<(), ToolError> {
     save_with_limit(root, feed, MAX_FEED_BYTES)
 }
 
+/// Append one item to the project's conversation, reading the latest feed while holding its lock
+/// so an event another writer saved just before it is kept. A notice from outside the run's live
+/// feed uses this; [`save`] starts from the caller's snapshot. When no feed file exists yet, it
+/// starts from the conversation rebuilt from the project, so the manifest history is kept.
+pub fn append(ws: &Workspace, item: FeedItem) -> Result<(), ToolError> {
+    if !ws.root.is_dir() {
+        return Err(ToolError::new(ErrorCode::FileError, "The project's folder isn't available, so its conversation wasn't saved."));
+    }
+    // The rebuilt history is only the fallback for a project with no feed file yet. Under the
+    // lock an existing feed always wins, so a save that landed meanwhile is never overwritten.
+    let fallback = load_for_write(ws).items;
+    let _guard = lock_feed(&ws.root)?;
+    let path = ws.root.join(FEED_FILE);
+    let mut items = match read_previous(&path)? {
+        Some(bytes) => match decode(&bytes)? {
+            Some(items) => items,
+            None => {
+                return Err(ToolError::new(ErrorCode::FileError, "This project's saved conversation is damaged, so the notice wasn't saved.")
+                    .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
+            }
+        },
+        None => fallback,
+    };
+    items.push(item);
+    let saved = Saved { version: FEED_VERSION, items };
+    let json = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
+    if json.len() as u64 > MAX_FEED_BYTES {
+        return Err(ToolError::new(ErrorCode::OverLimit, "The conversation is too large to save the notice safely. Its saved file is unchanged."));
+    }
+    crate::project::write_atomic(&path, &json)?;
+    #[cfg(unix)]
+    std::fs::File::open(&ws.root).and_then(|file| file.sync_all()).map_err(|error| ToolError::io(ws.root.display(), error))?;
+    Ok(())
+}
+
 /// Report in the project's conversation that an approval was allowed once but "always for this
 /// project" couldn't be saved. Best effort: the one-time approval stands, and the person sees why
-/// it will be asked again.
+/// it will be asked again. The notice is appended under the feed lock, so it keeps whatever the
+/// run saved just before it and is not overwritten by the next live save (which keeps errors).
 pub fn note_approval_not_saved(ws: &Workspace, error: &ToolError) {
     let guidance = error.remediation.clone().unwrap_or_else(|| error.message.clone());
-    let mut feed = load_for_write(ws);
-    feed.push(FeedItem::Error {
+    let item = FeedItem::Error {
         message: "The action was allowed this time, but \"always for this project\" couldn't be saved.".into(),
         remediation: Some(format!("It will be asked again next time. {guidance}")),
         log: None,
-    });
-    if let Err(save_error) = save(&ws.root, &mut feed) {
+    };
+    if let Err(save_error) = append(ws, item) {
         log::warn!("Couldn't report an unsaved approval in {}'s conversation: {}", ws.root.display(), save_error.message);
     }
 }
 
+/// Save under the feed lock, keeping receipt-bound answers and error notices another writer
+/// appended to the previous file.
 fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result<(), ToolError> {
     if let Some(error) = &feed.not_loaded {
         return Err(error.clone());
@@ -454,7 +491,15 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
     let damaged = match previous {
         Some(bytes) => match decode(&bytes)? {
             Some(saved) => {
+                // A notice another writer appended while this snapshot was in memory (a failed
+                // "always" save) isn't in it; keep it, or the live run's next save erases it.
+                let kept_errors: Vec<FeedItem> = saved.iter().filter(|item| matches!(item, FeedItem::Error { .. })).cloned().collect();
                 merge_submissions(root, &mut items, saved)?;
+                for error in kept_errors {
+                    if !items.contains(&error) {
+                        items.push(error);
+                    }
+                }
                 None
             }
             None => Some(bytes),
@@ -615,6 +660,51 @@ mod tests {
     // Existing format fixtures seed a writable value directly. Production writers retain load state.
     fn save(root: &Path, items: &[FeedItem]) -> Result<(), ToolError> {
         super::save(root, &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None })
+    }
+
+    /// A notice appended while a live run's feed snapshot is open in memory is not erased when
+    /// that snapshot saves; the run's own later event is kept too.
+    #[test]
+    fn a_saved_notice_survives_the_live_snapshots_next_save() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the conversation", TargetRef::None).unwrap();
+        let mut live = load_for_write(&ws);
+        live.push(FeedItem::Step { step: Step::Build, text: "building".into() });
+        super::save(&ws.root, &mut live).unwrap();
+        let mut snapshot = load_for_write(&ws);
+        note_approval_not_saved(&ws, &ToolError::new(ErrorCode::TimedOut, "busy"));
+        snapshot.push(FeedItem::Step { step: Step::Check, text: "checking".into() });
+        super::save(&ws.root, &mut snapshot).unwrap();
+        let saved = load(&ws);
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "checking")), "{saved:?}");
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+    }
+
+    /// The append reads the latest feed under its lock, so an event saved just before it stays.
+    #[test]
+    fn an_appended_notice_keeps_a_concurrent_event() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the conversation", TargetRef::None).unwrap();
+        let mut concurrent = load_for_write(&ws);
+        concurrent.push(FeedItem::Step { step: Step::Build, text: "building".into() });
+        super::save(&ws.root, &mut concurrent).unwrap();
+        note_approval_not_saved(&ws, &ToolError::new(ErrorCode::TimedOut, "busy"));
+        let saved = load(&ws);
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "building")), "{saved:?}");
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+    }
+
+    /// With no feed file yet, the append starts from the conversation rebuilt from the project,
+    /// so the manifest history is not replaced by the notice alone.
+    #[test]
+    fn an_appended_notice_keeps_the_manifest_history() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Keep the history", TargetRef::None).unwrap();
+        assert!(!ws.root.join(FEED_FILE).exists(), "no feed saved yet");
+        note_approval_not_saved(&ws, &ToolError::invalid("busy"));
+        let saved = load(&ws);
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::User(UserItem::Text(text)) if text == "Keep the history")), "{saved:?}");
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
     }
 
     #[test]

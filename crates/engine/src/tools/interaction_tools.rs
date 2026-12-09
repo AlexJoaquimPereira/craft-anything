@@ -2512,6 +2512,8 @@ mod tests {
         })
         .unwrap();
         e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        // The run's live feed snapshot, taken before the approval.
+        let mut live = crate::feed::load_for_write(&w);
         let held = craft_anything_platform::fs::open_lock_file(&w.root.join(crate::workspace::MANIFEST_LOCK), true).unwrap();
         held.try_lock().unwrap();
         let inbox = Inbox::new(w.inbox_dir());
@@ -2537,6 +2539,15 @@ mod tests {
             feed.iter().any(|item| matches!(item, crate::feed::FeedItem::Error { message, remediation: Some(r), .. }
                 if message.contains("always for this project") && r.contains("asked again"))),
             "{feed:?}"
+        );
+        // The run continues from its older snapshot: its next save keeps the notice and its event.
+        live.push(crate::feed::FeedItem::Paused);
+        crate::feed::save(&w.root, &mut live).unwrap();
+        let after = crate::feed::load(&w);
+        assert!(after.iter().any(|item| matches!(item, crate::feed::FeedItem::Paused)), "{after:?}");
+        assert!(
+            after.iter().any(|item| matches!(item, crate::feed::FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "{after:?}"
         );
     }
 

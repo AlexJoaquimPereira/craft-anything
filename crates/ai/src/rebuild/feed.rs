@@ -235,12 +235,16 @@ impl FeedLog {
         Ok(())
     }
 
+    /// Save the run's feed at most every couple of seconds, or now when asked. Answers given
+    /// elsewhere and error notices another writer appended are kept; the engine save merges them
+    /// into this run's snapshot.
     fn save(&mut self, now: bool) {
         if !now && self.saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
         // Answers given elsewhere while it runs (the CLI, an agent's project_inbox_answer) went
-        // into the file; keep them.
+        // into the file; keep them. Errors another writer appended (a failed "always" notice)
+        // are kept by the engine save, which merges them into this snapshot.
         if let Ok(ws) = Workspace::open(&self.root) {
             for item in load(&ws) {
                 if let FeedItem::Ask { request, answer: Some(a), submission: None } = item {
@@ -263,6 +267,26 @@ impl FeedLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed "always" notice appended while the run is live survives the run's next save, and
+    /// the run's own later event is kept too.
+    #[test]
+    fn an_unsaved_approval_notice_survives_the_runs_next_save() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "approval", "Build a clock", TargetRef::None).unwrap();
+        let mut log = FeedLog::open(&ws);
+        log.record(&RunEvent::Step { step: Step::Build, text: "building".into() });
+        craft_anything_engine::feed::note_approval_not_saved(&ws, &ToolError::invalid("busy"));
+        log.record(&RunEvent::Finished { ok: true, message: "done".into(), paused: false });
+        let saved = load(&ws);
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "building")), "{saved:?}");
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+        assert!(
+            log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "the run's own snapshot keeps the notice: {:?}",
+            log.items()
+        );
+    }
 
     /// Original protocol-shaped inputs: checklist snapshots are not tool calls, and the final
     /// snapshot need not mark every step complete. Exercise the parser through the saved feed.
