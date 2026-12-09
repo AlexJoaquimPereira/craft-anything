@@ -288,6 +288,47 @@ mod tests {
         );
     }
 
+    /// A failed Finished after an imported notice keeps the notice but still adds the failure
+    /// message: the notice must not be the last item.
+    #[test]
+    fn an_imported_notice_does_not_hide_a_failed_finished() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "failure", "Build a clock", TargetRef::None).unwrap();
+        let mut log = FeedLog::open(&ws);
+        log.record(&RunEvent::Step { step: Step::Build, text: "building".into() });
+        note_approval_not_saved(&ws, &ToolError::invalid("busy"));
+        log.save(true);
+        assert!(matches!(log.items().last(), Some(FeedItem::Step { .. })), "the latest event stays last: {:?}", log.items());
+        log.record(&RunEvent::Finished { ok: false, message: "The build failed".into(), paused: false });
+        let items = log.items();
+        assert!(items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{items:?}");
+        assert!(items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message == "The build failed")), "{items:?}");
+        assert!(matches!(items.last(), Some(FeedItem::Error { message, .. }) if message == "The build failed"), "{items:?}");
+    }
+
+    /// An imported notice before a streaming Agent keeps text folding into that row; the notice
+    /// survives the Finished save and the row is no longer left streaming.
+    #[test]
+    fn an_imported_notice_does_not_break_streamed_text() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "stream", "Build a clock", TargetRef::None).unwrap();
+        let mut log = FeedLog::open(&ws);
+        log.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "first".into() }));
+        note_approval_not_saved(&ws, &ToolError::invalid("busy"));
+        log.save(true);
+        assert!(matches!(log.items().last(), Some(FeedItem::Agent { streaming: true, .. })), "{:?}", log.items());
+        log.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "second".into() }));
+        let texts: Vec<&str> = log.items().iter().filter_map(|item| if let FeedItem::Agent { text, .. } = item { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["firstsecond"], "{:?}", log.items());
+        log.record(&RunEvent::Finished { ok: true, message: "done".into(), paused: false });
+        assert!(!log.items().iter().any(|item| matches!(item, FeedItem::Agent { streaming: true, .. })), "{:?}", log.items());
+        assert!(
+            log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "{:?}",
+            log.items()
+        );
+    }
+
     /// Original protocol-shaped inputs: checklist snapshots are not tool calls, and the final
     /// snapshot need not mark every step complete. Exercise the parser through the saved feed.
     #[test]

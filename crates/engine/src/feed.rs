@@ -495,11 +495,12 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
                 // "always" save) isn't in it; keep it, or the live run's next save erases it.
                 let kept_errors: Vec<FeedItem> = saved.iter().filter(|item| matches!(item, FeedItem::Error { .. })).cloned().collect();
                 merge_submissions(root, &mut items, saved)?;
-                for error in kept_errors {
-                    if !items.contains(&error) {
-                        items.push(error);
-                    }
-                }
+                // Keep the latest run event at the tail: TextDelta folds only into a streaming
+                // Agent that is last, and a failed Finished adds its message unless an Error is
+                // last. A notice goes just before the latest event, not after it.
+                let at = items.len().saturating_sub(1);
+                let missing: Vec<FeedItem> = kept_errors.into_iter().filter(|error| !items.contains(error)).collect();
+                items.splice(at..at, missing);
                 None
             }
             None => Some(bytes),
@@ -678,6 +679,7 @@ mod tests {
         let saved = load(&ws);
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "checking")), "{saved:?}");
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+        assert!(matches!(saved.last(), Some(FeedItem::Step { text, .. }) if text == "checking"), "the latest run event stays at the tail: {saved:?}");
     }
 
     /// The append reads the latest feed under its lock, so an event saved just before it stays.
