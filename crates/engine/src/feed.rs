@@ -493,6 +493,10 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
             Some(saved) => {
                 // A notice another writer appended while this snapshot was in memory (a failed
                 // "always" save) isn't in it; keep it, or the live run's next save erases it.
+                // Nothing removes an Error item on purpose today: runs only add them, plan
+                // updates drop Plan rows, and delivery projection drops withdrawn Ask rows.
+                // This merge relies on that; a future writer that clears a failure row must
+                // record the removal here, or the previous file's copy returns on every save.
                 let kept_errors: Vec<FeedItem> = saved.iter().filter(|item| matches!(item, FeedItem::Error { .. })).cloned().collect();
                 merge_submissions(root, &mut items, saved)?;
                 // Keep the latest run event at the tail: TextDelta folds only into a streaming

@@ -3134,6 +3134,22 @@ mod tests {
         assert_eq!(Workspace::open(&made.root).unwrap().manifest.limits_to_tell, None);
     }
 
+    /// A new project's first save keeps what `create_with` filled in and takes the lock, which
+    /// creates the inbox inside the new project.
+    #[test]
+    fn a_new_projects_first_save_keeps_its_fields_under_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_with(d.path(), "New", "x", TargetRef::None, |m| {
+            m.stack = "Godot".into();
+            m.asset_budget_usd = 7.5;
+        })
+        .unwrap();
+        assert_eq!((ws.manifest.stack.as_str(), ws.manifest.asset_budget_usd), ("Godot", 7.5));
+        assert!(ws.root.join(MANIFEST_LOCK).is_file(), "the first save leaves its lock in the inbox");
+        let disk = Workspace::open(&ws.root).unwrap().manifest;
+        assert_eq!((disk.stack.as_str(), disk.asset_budget_usd, disk.version), ("Godot", 7.5, MANIFEST_VERSION));
+    }
+
     #[test]
     fn a_version_1_manifest_reads_as_a_usual_project_and_new_fields_are_saved_only_when_set() {
         let v1 = br#"{"version":1,"name":"Old","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1}"#;

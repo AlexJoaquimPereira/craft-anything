@@ -176,7 +176,10 @@ cannot take the lock within two seconds reports that another writer is saving th
 writes nothing. The lock is a leaf: no feed or request lock is taken while it is held. It lives
 inside the project's already-reserved `inbox/`, not at the root, so a save never opens or locks a
 file the person already has named `craft.lock` (a copy still carries it as app content); an
-existing project gets the inbox and the lock on its next save. Saving does not remove the lock file; copies exclude the inbox and
+existing project gets the inbox and the lock on its next save. A file system that cannot lock
+files fails the save with its file-system error, as the feed lock does, so a project on such a
+drive can't be saved at all; that is a recorded choice, not a fallback to an unlocked write.
+Saving does not remove the lock file; copies exclude the inbox and
 ordinary deletion removes it with the other records, while a root-level `craft.lock` stays the
 person's file. Stable lock identity is guaranteed during normal saves only; coordinating
 concurrent project deletion, recreation and copying with these identities remains the separate
