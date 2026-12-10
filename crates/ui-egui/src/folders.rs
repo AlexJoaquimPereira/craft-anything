@@ -402,4 +402,22 @@ mod tests {
         assert!(!app.projects.iter().any(|p| p.root == ws.root), "stale Done::Projects snapshot must not re-add unlisted project");
         assert!(app.projects.iter().any(|p| p.root == listed_ws.root), "still-listed project remains in sidebar");
     }
+
+    /// A refreshed active project from Done::Projects becomes the open workspace, so a reopen
+    /// keeps its newer manifest instead of the older in-memory copy.
+    #[test]
+    fn done_projects_refreshes_the_active_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+
+        let mut disk = Workspace::open(&ws.root).unwrap();
+        disk.set_person(|m| m.note = "fresh".into()).unwrap();
+        let refreshed = Workspace::open(&ws.root).unwrap();
+
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects(vec![refreshed])) });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "fresh", "Done::Projects refreshes the open workspace");
+    }
 }

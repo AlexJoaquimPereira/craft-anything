@@ -199,16 +199,25 @@ pub fn token_total(u: &ProjectUsage, units: bool) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct RunTally {
     run: RunUsage,
+    /// When the live tally last took a turn, for deciding whether it is ahead of the saved
+    /// `usage.json` record after a reopen. A tally read from disk has no live time.
+    updated: Option<std::time::SystemTime>,
 }
 
 impl RunTally {
     pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
         self.run.add_turn(input, output, tokens_unknown, cost_usd, estimate);
+        self.updated = Some(std::time::SystemTime::now());
     }
 
     /// The line for a run whose tally was saved in usage.json, after an app restart.
     pub fn from_saved(run: &RunUsage) -> Self {
-        Self { run: run.clone() }
+        Self { run: run.clone(), updated: None }
+    }
+
+    /// When this live tally last took a turn; `None` for one read from disk.
+    pub fn updated(&self) -> Option<std::time::SystemTime> {
+        self.updated
     }
 
     /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.

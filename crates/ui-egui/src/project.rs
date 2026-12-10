@@ -339,7 +339,13 @@ impl CraftApp {
         let owned = self.runs.is_running(&root) || self.runs.position(&root).is_some();
         let clock = self.usage.entry(root.clone()).or_insert_with(|| crate::usage::ProjectClock::load(&root));
         if !owned {
-            self.last_run.remove(&root);
+            // Keep a live tally that is newer than usage.json: its save may not have landed yet.
+            // A newer saved record belongs to another attempt and replaces the stale live one.
+            let saved = std::fs::metadata(root.join(craft_anything_engine::workspace::USAGE_FILE)).and_then(|m| m.modified()).ok();
+            let live_is_newer = self.last_run.get(&root).and_then(crate::usage::RunTally::updated).is_some_and(|at| saved.is_none_or(|saved| at > saved));
+            if !live_is_newer {
+                self.last_run.remove(&root);
+            }
             clock.since = None;
             clock.read(&root);
         }
@@ -3542,6 +3548,29 @@ mod tests {
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
+    /// A newer saved attempt replaces a live tally left from an earlier attempt.
+    #[test]
+    fn reopening_replaces_a_live_tally_with_a_newer_saved_attempt() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage, USAGE_FILE};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut live = crate::usage::RunTally::default();
+        live.add_turn(5, 5, false, Some(0.5), false);
+        app.last_run.insert(ws.root.clone(), live);
+
+        let mut saved = RunUsage::default();
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+        let usage = std::fs::OpenOptions::new().write(true).open(ws.root.join(USAGE_FILE)).unwrap();
+        usage.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+
+        app.open_workspace(ws.clone());
+        assert!(!app.last_run.contains_key(&ws.root), "the newer saved attempt replaces the stale live tally");
+        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+    }
+
     /// Reopening while this app owns the run keeps the live clock and tally, not the saved read.
     #[test]
     fn reopening_a_project_keeps_a_live_runs_usage() {
@@ -3573,10 +3602,10 @@ mod tests {
         app.runs.stop_all();
     }
 
-    /// Pending completion bookkeeping is counted before a finished run's live tally is dropped,
-    /// so the session sees the turn once and the complete saved total is shown.
+    /// Pending completion bookkeeping is counted before deciding whether the live tally is old,
+    /// so the session sees the turn once and the newer live tally is kept.
     #[test]
-    fn reopening_processes_pending_completion_before_dropping_the_live_tally() {
+    fn reopening_processes_pending_completion_before_keeping_the_live_tally() {
         use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
 
         let d = tempfile::tempdir().unwrap();
@@ -3605,8 +3634,8 @@ mod tests {
         app.open_workspace(ws.clone());
         app.poll_run();
         assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (7, 2), "the bookkeeping turn is counted once");
-        assert!(!app.last_run.contains_key(&ws.root), "the finished run's live tally is dropped after bookkeeping");
-        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+        let live = app.last_run.get(&ws.root).expect("the newer live tally is kept after bookkeeping");
+        assert!(live.words().is_some_and(|words| words.contains("19 tokens")), "{:?}", live.words());
     }
 
     /// A same-project reopen keeps the workspace the early poll refreshed, not the sidebar clone.
@@ -3662,14 +3691,17 @@ mod tests {
         let mut saved = RunUsage::default();
         saved.add_turn(9_000, 3_000, false, Some(0.25), false);
         ProjectUsage::update(&b.root, |u| u.last_run = Some(saved)).unwrap();
+        let mut live = RunUsage::default();
+        live.add_turn(5, 5, false, Some(0.5), false);
+        app.last_run.insert(b.root.clone(), crate::usage::RunTally::from_saved(&live));
         fake.finish(&a.root);
         app.workspace = Some(a.clone());
 
         app.open_workspace(b.clone());
         app.poll_run();
         assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (7, 2), "the late bookkeeping turn is counted once");
-        assert!(!app.last_run.contains_key(&b.root), "the stopped run's live tally is invalidated after the drain");
-        assert_eq!(last_run_words(&app, &b.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+        let live = app.last_run.get(&b.root).expect("the drained live tally is kept because it is newer");
+        assert!(live.words().is_some_and(|words| words.contains("19 tokens")), "{:?}", live.words());
         app.runs.stop_all();
     }
 

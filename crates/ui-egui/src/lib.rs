@@ -2135,6 +2135,14 @@ impl CraftApp {
                 {
                     p.insert(0, ws.clone());
                 }
+                // The refreshed read is the active project's newest manifest. Keep it so a
+                // reopen doesn't put the older in-memory copy back; an unlisted active project
+                // stays as it is.
+                if let Some(active) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                    && let Some(refreshed) = p.iter().find(|w| w.root == active).cloned()
+                {
+                    self.workspace = Some(refreshed);
+                }
                 self.projects = p;
                 self.refresh_pins();
             }
