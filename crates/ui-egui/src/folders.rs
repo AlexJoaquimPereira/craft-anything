@@ -398,9 +398,44 @@ mod tests {
         // Stale `Done::Projects` snapshot arriving after "Stop listing" must not put the unlisted
         // folder's project back into `app.projects`, while still keeping listed projects visible.
         app.remove_project_folder(&ws.root);
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![ws.clone(), listed_ws.clone()], active: None }) });
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![ws.clone(), listed_ws.clone()], active: None, read: app.projects_read }),
+        });
         assert!(!app.projects.iter().any(|p| p.root == ws.root), "stale Done::Projects snapshot must not re-add unlisted project");
         assert!(app.projects.iter().any(|p| p.root == listed_ws.root), "still-listed project remains in sidebar");
+    }
+
+    /// Two reads can begin from the same workspace and finish out of order. The older one must
+    /// not put its older list or active entry back after the newer one applied.
+    #[test]
+    fn done_projects_ignores_a_read_that_began_before_the_newest_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.projects = vec![ws.clone()];
+        // The newest read has begun; the older one started just before it, from the same workspace.
+        app.projects_read = 2;
+
+        let mut older = ws.clone();
+        older.manifest.note = "older".into();
+        let mut newer = ws.clone();
+        newer.manifest.note = "newer".into();
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![older], active: Some(Box::new(ws.clone())), read: 1 }),
+        });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, ws.manifest.note, "the older read doesn't replace the workspace");
+        assert!(app.projects.iter().all(|w| w.manifest.note != "older"), "nor the project list");
+
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![newer], active: Some(Box::new(ws.clone())), read: 2 }),
+        });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "newer", "the newest read applies");
+        assert!(app.projects.iter().any(|w| w.manifest.note == "newer"));
     }
 
     /// A refreshed active project from Done::Projects becomes the open workspace, so a reopen
@@ -417,7 +452,10 @@ mod tests {
         disk.set_person(|m| m.note = "fresh".into()).unwrap();
         let refreshed = Workspace::open(&ws.root).unwrap();
 
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![refreshed], active: Some(Box::new(ws.clone())) }) });
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![refreshed], active: Some(Box::new(ws.clone())), read: app.projects_read }),
+        });
         assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "fresh", "Done::Projects refreshes the open workspace");
     }
 
@@ -434,7 +472,9 @@ mod tests {
         app.workspace = Some(changed);
         let stale = ws.clone();
 
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(snapshot)) }) });
+        let read = app.projects_read;
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(snapshot)), read }) });
         assert_eq!(app.workspace.as_ref().unwrap().manifest.asset_budget_usd, 42.0, "the changed active workspace isn't replaced by the older read");
+        assert!(app.projects_read > read, "a changed workspace is read again so its newer saved entry arrives");
     }
 }

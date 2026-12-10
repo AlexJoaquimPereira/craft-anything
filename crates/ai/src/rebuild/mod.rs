@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, RunUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -85,8 +85,9 @@ pub enum RunEvent {
     Step { step: Step, text: String },
     /// Something from the coding agent (text, tool calls, errors).
     Agent(AgentEvent),
-    /// The run saved usage.json; `revision` identifies the saved latest-run tally.
-    UsageSaved { revision: u64 },
+    /// The run saved usage.json; `attempt` is the build attempt the saved latest-run tally
+    /// belongs to (none before its first builder turn).
+    UsageSaved { attempt: Option<u64> },
     /// A note the person added while it worked, now read by the agent (as the feed shows it),
     /// with the pictures attached to it (their copies in the project).
     Note { shown: String, pictures: Vec<PathBuf> },
@@ -811,8 +812,7 @@ impl Worker {
                 if !clock.started {
                     u.last_run = None;
                 }
-                let run = u.last_run.get_or_insert_with(RunUsage::default);
-                run.add_turn(0, 0, true, (unsaved > 0.0).then_some(unsaved), false);
+                u.run_tally().add_turn(0, 0, true, (unsaved > 0.0).then_some(unsaved), false);
                 u.tokens_incomplete = true;
             }
             if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
@@ -827,19 +827,18 @@ impl Worker {
                 u.tokens_incomplete = true;
                 if !pending {
                     // A bill without a pending turn still belongs in the run tally once.
-                    let run = u.last_run.get_or_insert_with(RunUsage::default);
-                    run.add_turn(0, 0, true, Some(unsaved), false);
+                    u.run_tally().add_turn(0, 0, true, Some(unsaved), false);
                 }
             }
         });
         match saved {
-            Ok(revision) => {
+            Ok(attempt) => {
                 self.spend.unsaved_billed_usd = 0.0;
                 clock.pending = false;
                 if first_turn || pending {
                     clock.started = true;
                 }
-                self.emit(RunEvent::UsageSaved { revision });
+                self.emit(RunEvent::UsageSaved { attempt });
             }
             Err(e) => {
                 log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);

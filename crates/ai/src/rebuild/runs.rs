@@ -308,7 +308,7 @@ mod tests {
     /// A failed reset of the previous Try again line refuses the start before the starter runs.
     #[test]
     fn a_failed_last_run_reset_refuses_the_start() {
-        use craft_anything_engine::workspace::{USAGE_FILE, USAGE_VERSION};
+        use craft_anything_engine::workspace::{RunUsage, USAGE_FILE, USAGE_VERSION};
 
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();

@@ -199,9 +199,9 @@ pub fn token_total(u: &ProjectUsage, units: bool) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct RunTally {
     run: RunUsage,
-    /// The saved latest-run revision this tally was built from; `None` for a tally read from
-    /// disk, which must not be preferred over a newer saved record.
-    revision: Option<u64>,
+    /// The saved attempt this live tally belongs to; `None` for a tally read from disk, which
+    /// must not be preferred over a newer saved record.
+    attempt: Option<u64>,
 }
 
 impl RunTally {
@@ -209,20 +209,25 @@ impl RunTally {
         self.run.add_turn(input, output, tokens_unknown, cost_usd, estimate);
     }
 
-    /// Add a live turn and remember the saved revision the run's usage was at when it arrived.
-    pub fn add_turn_at(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, revision: Option<u64>) {
+    /// Add a live turn and remember the saved attempt the run's usage was at when it arrived.
+    pub fn add_turn_at(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, attempt: Option<u64>) {
         self.add_turn(input, output, tokens_unknown, cost_usd, estimate);
-        self.revision = revision;
+        self.attempt = attempt;
     }
 
     /// The line for a run whose tally was saved in usage.json, after an app restart.
     pub fn from_saved(run: &RunUsage) -> Self {
-        Self { run: run.clone(), revision: None }
+        Self { run: run.clone(), attempt: None }
     }
 
-    /// The saved revision this live tally belongs to; `None` for one read from disk.
-    pub fn revision(&self) -> Option<u64> {
-        self.revision
+    /// The saved attempt this live tally belongs to; `None` for one read from disk.
+    pub fn attempt(&self) -> Option<u64> {
+        self.attempt
+    }
+
+    /// Builder turns in this tally, to tell a record with newer saves from an older live one.
+    pub fn turns(&self) -> u32 {
+        self.run.turns
     }
 
     /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.

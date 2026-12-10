@@ -308,10 +308,12 @@ pub enum Done {
         /// draft edited while the SSH check runs is newer than this and must not be cleared.
         submitted_command: Option<String>,
     },
-    /// The projects folder was listed, with the active workspace it saw when the read began.
+    /// The projects folder was listed, with the active workspace it saw when the read began,
+    /// and the read's place in the order they started (`read`).
     Projects {
         projects: Vec<craft_anything_engine::workspace::Workspace>,
         active: Option<Box<craft_anything_engine::workspace::Workspace>>,
+        read: u64,
     },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
@@ -637,13 +639,16 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
-    /// The latest usage save revision a run reported, kept so a late TurnDone carries the
-    /// revision from when the run saved it, not when the UI received the event.
-    usage_revision: std::collections::HashMap<PathBuf, u64>,
+    /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
+    /// attempt from when the run saved it, not when the UI received the event.
+    usage_attempt: std::collections::HashMap<PathBuf, u64>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
     conversation_jobs: project::ConversationJobs,
+    /// The newest projects read started. Reads can finish out of order, so one that began
+    /// earlier must not put its older list (or active workspace) back over a newer one.
+    projects_read: u64,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -827,9 +832,10 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
-            usage_revision: Default::default(),
+            usage_attempt: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
+            projects_read: 0,
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -2134,31 +2140,41 @@ impl CraftApp {
         };
         match done {
             Done::Nothing => {}
-            Done::Projects { mut projects, active } => {
-                projects.retain(|w| self.settings.lists_project(&w.root));
-                if let Some(ws) = &self.workspace
-                    && self.settings.lists_project(&ws.root)
-                    && !projects.iter().any(|w| w.root == ws.root)
-                {
-                    projects.insert(0, ws.clone());
+            Done::Projects { mut projects, active, read } => {
+                // Reads can finish out of order. One that began before the newest read is
+                // already older than what the newest one will deliver, even if both began from
+                // the same workspace, so it can't put its list or active entry back.
+                if read == self.projects_read {
+                    projects.retain(|w| self.settings.lists_project(&w.root));
+                    if let Some(ws) = &self.workspace
+                        && self.settings.lists_project(&ws.root)
+                        && !projects.iter().any(|w| w.root == ws.root)
+                    {
+                        projects.insert(0, ws.clone());
+                    }
+                    // Only take the refreshed active project when it still matches the workspace
+                    // the read began with. A person-field change such as a budget through
+                    // `try_set_person` may not move `manifest.updated_ms`, so compare the
+                    // workspace itself; an unlisted active project stays as it is.
+                    let unchanged = match (active.as_deref(), &self.workspace) {
+                        (Some(snapshot), Some(current)) => snapshot == current,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if unchanged
+                        && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                        && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
+                    {
+                        self.workspace = Some(refreshed);
+                    }
+                    self.projects = projects;
+                    self.refresh_pins();
+                    if !unchanged {
+                        // The workspace changed while this read ran, so the active entry it saw
+                        // is old. Read again from the workspace as it is now.
+                        self.refresh_projects();
+                    }
                 }
-                // Only take the refreshed active project when it still matches the workspace the
-                // read began with. A person-field change such as a budget through
-                // `try_set_person` may not move `manifest.updated_ms`, so compare the workspace
-                // itself; an unlisted active project stays as it is.
-                let unchanged = match (active.as_deref(), &self.workspace) {
-                    (Some(snapshot), Some(current)) => snapshot == current,
-                    (None, None) => true,
-                    _ => false,
-                };
-                if unchanged
-                    && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
-                    && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
-                {
-                    self.workspace = Some(refreshed);
-                }
-                self.projects = projects;
-                self.refresh_pins();
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),

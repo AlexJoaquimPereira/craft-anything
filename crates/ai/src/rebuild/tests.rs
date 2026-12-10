@@ -3691,7 +3691,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
 /// A reset that cannot be saved is returned, so a start can refuse rather than show the old line.
 #[test]
 fn a_failed_last_run_reset_is_returned() {
-    use craft_anything_engine::workspace::{USAGE_FILE, USAGE_VERSION};
+    use craft_anything_engine::workspace::{RunUsage, USAGE_FILE, USAGE_VERSION};
 
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();

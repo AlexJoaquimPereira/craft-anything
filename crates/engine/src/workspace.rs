@@ -721,12 +721,18 @@ pub struct ProjectUsage {
     /// What the latest build run's turns used, kept in the project so the Try again line
     /// survives an app restart. A question's own cost is not part of this run.
     pub last_run: Option<RunUsage>,
+    /// The highest build attempt id given out. A new run's tally takes the next one, so a live
+    /// tally can be told apart from an older attempt even when their figures happen to match.
+    pub last_attempt: u64,
 }
 
 /// What one build run's builder turns used, for the line beside Try again.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunUsage {
+    /// Which build attempt this tally belongs to (0 for a record from before attempts were
+    /// kept). It stays the same across every save within the run and changes for a new one.
+    pub attempt: u64,
     /// Builder turns in the run.
     pub turns: u32,
     pub input_tokens: u64,
@@ -763,25 +769,6 @@ impl RunUsage {
         }
     }
 
-    /// A stable revision of this run tally's content. The UI uses it to tell a live tally from
-    /// the same attempt (its save may not have landed yet) apart from a newer attempt's saved one.
-    pub fn revision(&self) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut feed = |value: u64| {
-            hash ^= value;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        feed(u64::from(self.turns));
-        feed(self.input_tokens);
-        feed(self.output_tokens);
-        feed(u64::from(self.tokens_incomplete));
-        feed(self.cost_usd.to_bits());
-        feed(self.api_billed_usd.to_bits());
-        feed(u64::from(self.priced));
-        feed(u64::from(self.unpriced));
-        hash
-    }
-
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -810,9 +797,9 @@ pub const USAGE_FILE: &str = "usage.json";
 /// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
 pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
 /// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
-pub const USAGE_VERSION: u32 = 3;
+pub const USAGE_VERSION: u32 = 4;
 /// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
-const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3];
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3, usage_v3_to_v4];
 const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -834,6 +821,17 @@ fn usage_v1_to_v2(doc: &mut Value) -> Result<(), String> {
 fn usage_v2_to_v3(doc: &mut Value) -> Result<(), String> {
     let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
     obj.entry("last_run").or_insert(Value::Null);
+    Ok(())
+}
+
+/// Version 4 adds the build attempt a `last_run` tally belongs to. A tally from before it has no
+/// attempt id (`0`), which no live run matches; saving under this version keeps it from now on.
+fn usage_v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_attempt").or_insert(Value::from(0));
+    if let Some(run) = obj.get_mut("last_run").and_then(Value::as_object_mut) {
+        run.entry("attempt").or_insert(Value::from(0));
+    }
     Ok(())
 }
 
@@ -931,15 +929,16 @@ impl ProjectUsage {
         }
     }
 
-    /// The revision of the saved latest-run tally, for ordering a live UI tally against it.
-    pub fn last_run_revision(&self) -> u64 {
-        self.last_run.as_ref().map_or(0, RunUsage::revision)
+    /// The attempt the saved latest-run tally belongs to, for matching a live UI tally to it.
+    /// `None` when there is no tally, or one from before attempt ids were kept.
+    pub fn last_run_attempt(&self) -> Option<u64> {
+        self.last_run.as_ref().map(|run| run.attempt).filter(|attempt| *attempt != 0)
     }
 
     /// Change the saved usage (the run's job). A file from a newer Craft Anything, or one that
     /// can't be read, is left alone: writing over it would lose what it counted. Returns the
-    /// revision of the saved latest-run tally after the change.
-    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<u64, ToolError> {
+    /// attempt of the saved latest-run tally, if it has one.
+    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<Option<u64>, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mut u) = ProjectUsage::read(root).known() else {
             return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
@@ -952,7 +951,7 @@ impl ProjectUsage {
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&root.join(USAGE_FILE), &json)?;
-        Ok(u.last_run_revision())
+        Ok(u.last_run_attempt())
     }
 
     /// Set an unreadable usage.json aside as [`USAGE_SET_ASIDE`] and start counting again, so the
@@ -1026,9 +1025,23 @@ impl ProjectUsage {
         self.tokens_incomplete |= tokens_unknown;
         self.add_turn(input, output, cost_usd, estimate);
         if first_turn {
-            self.last_run = Some(RunUsage::default());
+            self.last_run = None;
         }
-        self.last_run.get_or_insert_with(RunUsage::default).add_turn(input, output, tokens_unknown, cost_usd, estimate);
+        self.run_tally().add_turn(input, output, tokens_unknown, cost_usd, estimate);
+    }
+
+    /// The latest run's tally, starting it with the next attempt id when it doesn't have one yet.
+    /// Every save in one attempt finds the same id; a new attempt's first turn gets a new one.
+    pub fn run_tally(&mut self) -> &mut RunUsage {
+        let run = self.last_run.get_or_insert_with(RunUsage::default);
+        if run.attempt == 0 {
+            self.last_attempt = self.last_attempt.saturating_add(1);
+            run.attempt = self.last_attempt;
+        } else {
+            // A tally installed directly (a hand edit or a test) mustn't push the next id back.
+            self.last_attempt = self.last_attempt.max(run.attempt);
+        }
+        run
     }
 
     /// The part of the cost that is a coding agent's estimate rather than a key's charge.
@@ -2441,7 +2454,7 @@ mod tests {
         )
         .unwrap();
         let v = serde_json::to_value(ProjectUsage::read(root).known().unwrap()).unwrap();
-        assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["input_tokens"].as_u64()), (Some(1), Some(17)), "{v}");
+        assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["attempt"].as_u64()), (Some(1), Some(0)), "a tally from before attempts keeps no id: {v}");
 
         std::fs::write(root.join(USAGE_FILE), br#"{"version":2,"work_ms":8,"restarted":true}"#).unwrap();
         let upgraded = ProjectUsage::read(root).known().unwrap();
@@ -2450,19 +2463,35 @@ mod tests {
         assert!(upgraded.restarted, "the version 2 field is kept");
     }
 
-    /// A saved run revision moves with the latest run's tally, not with project totals.
+    /// One run keeps its attempt id across every save, and a new attempt gets a new one, so the
+    /// UI can match a live tally to the saved record it belongs to.
     #[test]
-    fn a_usage_revision_tracks_only_the_latest_run_tally() {
+    fn a_run_keeps_its_attempt_id_across_saves_and_a_new_attempt_gets_a_new_one() {
         let dir = tempfile::tempdir().unwrap();
-        let mut first = RunUsage::default();
-        first.add_turn(10, 5, false, Some(0.25), false);
-        let revision = ProjectUsage::update(dir.path(), |u| u.last_run = Some(first.clone())).unwrap();
-        let same = ProjectUsage::update(dir.path(), |u| u.work_ms += 1_000).unwrap();
-        assert_eq!(revision, same, "project totals don't change the run revision");
-        let mut second = first;
-        second.add_turn(7, 2, true, None, false);
-        let changed = ProjectUsage::update(dir.path(), |u| u.last_run = Some(second)).unwrap();
-        assert_ne!(revision, changed);
+        let first =
+            ProjectUsage::update(dir.path(), |u| u.add_run_turn(10, 5, false, Some(0.25), false, true)).unwrap().expect("the first turn starts an attempt");
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().last_run_attempt(), Some(first));
+
+        let same = ProjectUsage::update(dir.path(), |u| u.add_run_turn(7, 2, true, None, false, false)).unwrap();
+        assert_eq!(same, Some(first), "a later turn in the same run keeps its attempt");
+        let question = ProjectUsage::update(dir.path(), |u| u.add_turn(100, 50, Some(0.1), false)).unwrap();
+        assert_eq!(question, Some(first), "a question doesn't start a new attempt");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("a new attempt gets an id");
+        assert!(next > first, "a new attempt is distinct: {next} after {first}");
+        let saved = ProjectUsage::read(dir.path()).known().unwrap();
+        assert_eq!(saved.last_attempt, next);
+        assert_eq!(saved.last_run.as_ref().map(|run| (run.attempt, run.turns)), Some((next, 1)));
+    }
+
+    /// A tally installed directly with an id can't make the next attempt go backwards.
+    #[test]
+    fn a_directly_installed_attempt_raises_the_next_id() {
+        let mut u = ProjectUsage { last_run: Some(RunUsage { attempt: 7, ..RunUsage::default() }), ..ProjectUsage::default() };
+        assert_eq!(u.run_tally().attempt, 7);
+        assert_eq!(u.last_attempt, 7);
+        u.last_run = None;
+        assert_eq!(u.run_tally().attempt, 8, "the next attempt follows the installed one");
     }
 
     /// A build turn is part of the latest run; a question's turn is only a project total.
