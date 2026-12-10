@@ -236,15 +236,15 @@ impl FeedLog {
     }
 
     /// Save the run's feed at most every couple of seconds, or now when asked. Answers given
-    /// elsewhere and error notices another writer appended are kept; the engine save merges them
-    /// into this run's snapshot.
+    /// elsewhere are kept; error notices another writer appended are kept in the file by the
+    /// engine save, but not merged into this run's snapshot (they appear on the next read).
     fn save(&mut self, now: bool) {
         if !now && self.saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
         // Answers given elsewhere while it runs (the CLI, an agent's project_inbox_answer) went
         // into the file; keep them. Errors another writer appended (a failed "always" notice)
-        // are kept by the engine save, which merges them into this snapshot.
+        // are kept in the file by the engine save; the live snapshot isn't refreshed here.
         if let Ok(ws) = Workspace::open(&self.root) {
             for item in load(&ws) {
                 if let FeedItem::Ask { request, answer: Some(a), submission: None } = item {
@@ -268,10 +268,10 @@ impl FeedLog {
 mod tests {
     use super::*;
 
-    /// A failed "always" notice appended while the run is live survives the run's next save, and
-    /// the run's own later event is kept too.
+    /// A failed "always" notice is saved for the next read; the live run's snapshot is not
+    /// refreshed, but its later event stays and the notice survives the next save.
     #[test]
-    fn an_unsaved_approval_notice_survives_the_runs_next_save() {
+    fn an_unsaved_approval_notice_is_saved_for_the_next_read() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "approval", "Build a clock", TargetRef::None).unwrap();
         let mut log = FeedLog::open(&ws);
@@ -282,34 +282,49 @@ mod tests {
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "building")), "{saved:?}");
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
         assert!(
-            log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
-            "the run's own snapshot keeps the notice: {:?}",
+            !log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "the live snapshot isn't refreshed: {:?}",
             log.items()
+        );
+        let reopened = FeedLog::open(&ws);
+        assert!(reopened.items().iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "building")), "{:?}", reopened.items());
+        assert!(
+            reopened.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "{:?}",
+            reopened.items()
         );
     }
 
-    /// A failed Finished after an imported notice keeps the notice but still adds the failure
-    /// message: the notice must not be the last item.
+    /// An appended notice stays before the latest event in the file, so a later failed Finished
+    /// still adds its failure message on the next read; the live snapshot isn't refreshed.
     #[test]
-    fn an_imported_notice_does_not_hide_a_failed_finished() {
+    fn an_appended_notice_does_not_hide_a_failed_finished() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "failure", "Build a clock", TargetRef::None).unwrap();
         let mut log = FeedLog::open(&ws);
         log.record(&RunEvent::Step { step: Step::Build, text: "building".into() });
         note_approval_not_saved(&ws, &ToolError::invalid("busy"));
         log.save(true);
-        assert!(matches!(log.items().last(), Some(FeedItem::Step { .. })), "the latest event stays last: {:?}", log.items());
+        assert!(
+            !log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "the live snapshot isn't refreshed: {:?}",
+            log.items()
+        );
         log.record(&RunEvent::Finished { ok: false, message: "The build failed".into(), paused: false });
-        let items = log.items();
-        assert!(items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{items:?}");
-        assert!(items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message == "The build failed")), "{items:?}");
-        assert!(matches!(items.last(), Some(FeedItem::Error { message, .. }) if message == "The build failed"), "{items:?}");
+        log.save(true);
+        let saved = load(&ws);
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
+        assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message == "The build failed")), "{saved:?}");
+        assert!(matches!(saved.last(), Some(FeedItem::Error { message, .. }) if message == "The build failed"), "{saved:?}");
+        let live = log.items();
+        assert!(live.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message == "The build failed")), "{live:?}");
+        assert!(!live.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{live:?}");
     }
 
-    /// An imported notice before a streaming Agent keeps text folding into that row; the notice
-    /// survives the Finished save and the row is no longer left streaming.
+    /// An appended notice stays before the latest streaming Agent in the file, so text still
+    /// folds into one row and that row stops streaming; the live snapshot isn't refreshed.
     #[test]
-    fn an_imported_notice_does_not_break_streamed_text() {
+    fn an_appended_notice_does_not_break_streamed_text() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "stream", "Build a clock", TargetRef::None).unwrap();
         let mut log = FeedLog::open(&ws);
@@ -322,10 +337,15 @@ mod tests {
         assert_eq!(texts, ["firstsecond"], "{:?}", log.items());
         log.record(&RunEvent::Finished { ok: true, message: "done".into(), paused: false });
         assert!(!log.items().iter().any(|item| matches!(item, FeedItem::Agent { streaming: true, .. })), "{:?}", log.items());
+        let reopened = FeedLog::open(&ws);
+        let texts: Vec<&str> =
+            reopened.items().iter().filter_map(|item| if let FeedItem::Agent { text, .. } = item { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["firstsecond"], "{:?}", reopened.items());
+        assert!(!reopened.items().iter().any(|item| matches!(item, FeedItem::Agent { streaming: true, .. })), "{:?}", reopened.items());
         assert!(
-            log.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            reopened.items().iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
             "{:?}",
-            log.items()
+            reopened.items()
         );
     }
 

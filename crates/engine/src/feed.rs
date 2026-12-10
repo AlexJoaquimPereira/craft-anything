@@ -455,6 +455,8 @@ pub fn append(ws: &Workspace, item: FeedItem) -> Result<(), ToolError> {
 /// project" couldn't be saved. Best effort: the one-time approval stands, and the person sees why
 /// it will be asked again. The notice is appended under the feed lock, so it keeps whatever the
 /// run saved just before it and is not overwritten by the next live save (which keeps errors).
+/// A run already showing its conversation doesn't reload the feed: the notice appears when the
+/// conversation is next read. Live refresh belongs in a separate UI change.
 pub fn note_approval_not_saved(ws: &Workspace, error: &ToolError) {
     let guidance = error.remediation.clone().unwrap_or_else(|| error.message.clone());
     let item = FeedItem::Error {
@@ -488,40 +490,45 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
             .with_remediation("Reopen the project to read the current conversation. Nothing was written."));
     }
     let mut items = feed.items.clone();
-    let damaged = match previous {
+    let (mut file_items, damaged) = match previous {
         Some(bytes) => match decode(&bytes)? {
             Some(saved) => {
                 // A notice another writer appended while this snapshot was in memory (a failed
-                // "always" save) isn't in it; keep it, or the live run's next save erases it.
-                // Nothing removes an Error item on purpose today: runs only add them, plan
-                // updates drop Plan rows, and delivery projection drops withdrawn Ask rows.
+                // "always" save) isn't in it; keep it in the file, or the live run's next save
+                // erases it. The live snapshot is not refreshed here: the notice appears when the
+                // conversation is next read (a known limitation; live refresh is a separate UI
+                // change). Nothing removes an Error item on purpose today: runs only add them,
+                // plan updates drop Plan rows, and delivery projection drops withdrawn Ask rows.
                 // This merge relies on that; a future writer that clears a failure row must
                 // record the removal here, or the previous file's copy returns on every save.
                 let kept_errors: Vec<FeedItem> = saved.iter().filter(|item| matches!(item, FeedItem::Error { .. })).cloned().collect();
                 merge_submissions(root, &mut items, saved)?;
+                let mut file_items = items.clone();
                 // Keep the latest run event at the tail: TextDelta folds only into a streaming
                 // Agent that is last, and a failed Finished adds its message unless an Error is
                 // last. A notice goes just before the latest event, not after it.
-                let at = items.len().saturating_sub(1);
-                let missing: Vec<FeedItem> = kept_errors.into_iter().filter(|error| !items.contains(error)).collect();
-                items.splice(at..at, missing);
-                None
+                let at = file_items.len().saturating_sub(1);
+                let missing: Vec<FeedItem> = kept_errors.into_iter().filter(|error| !file_items.contains(error)).collect();
+                file_items.splice(at..at, missing);
+                (file_items, None)
             }
-            None => Some(bytes),
+            None => (items.clone(), Some(bytes)),
         },
-        None => None,
+        None => (items.clone(), None),
     };
     let backup = damaged.as_ref().map(|_| unused_backup_path(root)).transpose()?;
     if let Some(backup) = &backup {
         let notice =
             FeedItem::Error { message: DAMAGED_NOTICE.into(), remediation: Some(format!("The complete original is kept at {}.", backup.display())), log: None };
-        if let Some(item) = items.iter_mut().find(|item| matches!(item, FeedItem::Error { message, .. } if message == DAMAGED_NOTICE)) {
-            *item = notice;
-        } else {
-            items.insert(0, notice);
+        for target in [&mut items, &mut file_items] {
+            if let Some(item) = target.iter_mut().find(|item| matches!(item, FeedItem::Error { message, .. } if message == DAMAGED_NOTICE)) {
+                *item = notice.clone();
+            } else {
+                target.insert(0, notice.clone());
+            }
         }
     }
-    let saved = Saved { version: FEED_VERSION, items };
+    let saved = Saved { version: FEED_VERSION, items: file_items };
     let json = serde_json::to_vec(&saved).map_err(|e| ToolError::internal(e.to_string()))?;
     if json.len() as u64 > max_bytes {
         return Err(ToolError::new(ErrorCode::OverLimit, "The conversation is too large to save safely. Its saved file is unchanged."));
@@ -530,7 +537,7 @@ fn save_with_limit(root: &Path, feed: &mut LoadedFeed, max_bytes: u64) -> Result
         keep_damaged(root, backup, bytes)?;
     }
     crate::project::write_atomic(&path, &json)?;
-    feed.items = saved.items;
+    feed.items = items;
     feed.damaged = None;
     #[cfg(unix)]
     std::fs::File::open(root).and_then(|file| file.sync_all()).map_err(|error| ToolError::io(root.display(), error))?;
@@ -667,10 +674,10 @@ mod tests {
         super::save(root, &mut LoadedFeed { items: items.to_vec(), not_loaded: None, damaged: None })
     }
 
-    /// A notice appended while a live run's feed snapshot is open in memory is not erased when
-    /// that snapshot saves; the run's own later event is kept too.
+    /// A notice appended while a live run's feed snapshot is open in memory is kept in the file
+    /// when that snapshot saves, without refreshing the live snapshot; it appears on the next read.
     #[test]
-    fn a_saved_notice_survives_the_live_snapshots_next_save() {
+    fn a_saved_notice_stays_in_the_file_until_the_next_read() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "x", "Keep the conversation", TargetRef::None).unwrap();
         let mut live = load_for_write(&ws);
@@ -684,6 +691,18 @@ mod tests {
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Step { text, .. } if text == "checking")), "{saved:?}");
         assert!(saved.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))), "{saved:?}");
         assert!(matches!(saved.last(), Some(FeedItem::Step { text, .. }) if text == "checking"), "the latest run event stays at the tail: {saved:?}");
+        assert!(
+            !snapshot.items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "the live snapshot isn't refreshed: {:?}",
+            snapshot.items
+        );
+        let reopened = load_for_write(&ws);
+        assert!(
+            reopened.items.iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "{:?}",
+            reopened.items
+        );
+        assert!(matches!(reopened.items.last(), Some(FeedItem::Step { text, .. }) if text == "checking"), "{:?}", reopened.items);
     }
 
     /// The append reads the latest feed under its lock, so an event saved just before it stays.

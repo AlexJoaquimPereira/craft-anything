@@ -3400,9 +3400,11 @@ mod tests {
             std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
             make(&root);
             let mut ws = Workspace::create_at(&root, name, "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+            #[cfg(unix)]
             let before = std::fs::metadata(root.join("craft.lock")).unwrap();
             ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
             ws.save().unwrap();
+            #[cfg(unix)]
             let after = std::fs::metadata(root.join("craft.lock")).unwrap();
             check(&root);
             #[cfg(unix)]

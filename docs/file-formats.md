@@ -187,7 +187,9 @@ project-lifecycle change.
 
 Every feed save holds the permanent regular `<project>/inbox/feed.lock` (owner-only on Unix; on
 Windows it inherits the inbox's permissions), rereads the latest feed, and keeps receipt-bound
-replies and error notices (a failed "always" save) that other writers saved. Lock ordering is
+replies and error notices (a failed "always" save) that other writers saved. A live run doesn't
+reload those error notices; they appear when the conversation is next read (live refresh is a
+separate UI change). Lock ordering is
 request then feed; saving never takes a request lock. Competing submitters or feed writers
 report a busy error after two seconds. An absent inbox is created only under an existing
 project root, without creating ancestors; a linked or non-directory inbox is refused. Saving
