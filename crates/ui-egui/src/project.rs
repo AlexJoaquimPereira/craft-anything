@@ -324,7 +324,16 @@ impl CraftApp {
             self.read_conversation(&ws);
             self.load_asked(&ws);
         }
+        // Keep what the early poll refreshed for this project; a different project takes the
+        // sidebar's workspace.
+        let ws = if same { self.workspace.clone().unwrap_or(ws) } else { ws };
         self.workspace = Some(ws.clone());
+        // A stopped run's remaining events can be queued by the first poll or the conversation
+        // read above. Drain them before deciding the live tally is finished, then recheck whether
+        // a run still owns this project.
+        while !self.conversation_jobs.bookkeeping.is_empty() {
+            self.poll_run();
+        }
         // Reopening reads the usage saved since this app last showed the project. A run this app
         // owns keeps its live clock and tally; an older saved read must not replace them.
         let owned = self.runs.is_running(&root) || self.runs.position(&root).is_some();
@@ -3598,6 +3607,70 @@ mod tests {
         assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (7, 2), "the bookkeeping turn is counted once");
         assert!(!app.last_run.contains_key(&ws.root), "the finished run's live tally is dropped after bookkeeping");
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+    }
+
+    /// A same-project reopen keeps the workspace the early poll refreshed, not the sidebar clone.
+    #[test]
+    fn reopening_the_same_project_keeps_the_refreshed_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let stale = ws.clone();
+        Workspace::open(&ws.root).unwrap().set_person(|m| m.note = "fresh".into()).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(stale.clone());
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::Finished { ok: true, message: "done".into(), paused: false }));
+        app.open_workspace(stale);
+
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "fresh", "the refreshed workspace isn't replaced by the stale sidebar clone");
+    }
+
+    /// A stopped run's events queued after the early poll are drained before its live tally is
+    /// invalidated, even when a queued run starts during that poll.
+    #[test]
+    fn reopening_drains_bookkeeping_queued_after_the_early_poll() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let fake = std::sync::Arc::new(rebuild::StandIns::new());
+        let mut app = app_with_runs(&fake);
+        let b_root = b.root.clone();
+        let fake_in = fake.clone();
+        let mut starter = fake.starter();
+        app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            let run = starter(hub, ws.clone(), opts)?;
+            if ws.root == b_root {
+                fake_in.send(
+                    &ws.root,
+                    RunEvent::Agent(AgentEvent::TurnDone {
+                        backend: "stand-in".into(),
+                        input_tokens: 7,
+                        output_tokens: 2,
+                        tokens_unknown: false,
+                        cost_usd: Some(0.01),
+                        cost_is_estimate: false,
+                    }),
+                );
+                fake_in.finish(&ws.root);
+            }
+            Ok(run)
+        }));
+        app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+        app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+        let mut saved = RunUsage::default();
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&b.root, |u| u.last_run = Some(saved)).unwrap();
+        fake.finish(&a.root);
+        app.workspace = Some(a.clone());
+
+        app.open_workspace(b.clone());
+        app.poll_run();
+        assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (7, 2), "the late bookkeeping turn is counted once");
+        assert!(!app.last_run.contains_key(&b.root), "the stopped run's live tally is invalidated after the drain");
+        assert_eq!(last_run_words(&app, &b.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+        app.runs.stop_all();
     }
 
     #[test]
