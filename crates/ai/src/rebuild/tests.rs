@@ -3598,7 +3598,7 @@ fn a_workers_first_turn_replaces_the_previous_runs_tally() {
     .unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
     worker.record_usage(Some(&AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3626,16 +3626,17 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
     worker.record_usage(None);
 
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
 }
 
-/// A failed first save keeps the turn's key bill and still replaces the previous run's tally
-/// when the retried save works.
+/// A failed first turn is recovered by the next successful update even when that update is
+/// `record_usage(None)`, and a later turn appends to the recovered tally without counting the
+/// bill twice.
 #[test]
-fn a_failed_first_save_keeps_the_bill_and_retries_the_run_tally() {
+fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
 
     let d = tempfile::tempdir().unwrap();
@@ -3651,8 +3652,7 @@ fn a_failed_first_save_keeps_the_bill_and_retries_the_run_tally() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
-    worker.spend.unsaved_billed_usd = 0.25;
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3661,18 +3661,44 @@ fn a_failed_first_save_keeps_the_bill_and_retries_the_run_tally() {
         cost_usd: Some(cost_usd),
         cost_is_estimate: false,
     };
-    worker.record_usage(Some(&turn(0.1)));
-    assert_eq!(worker.spend.unsaved_billed_usd, 0.35, "the failed turn's bill is kept");
-    assert!(!worker.usage.as_ref().unwrap().started, "the failed save isn't a started run");
+    worker.record_usage(Some(&turn(0.25)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert!(clock.pending && !clock.started, "the failed first turn stays pending without starting");
+    assert!((worker.spend.unsaved_billed_usd - 0.25).abs() < 1e-9);
 
+    // The next successful update is the run's end, not another builder turn.
     std::fs::write(ws.root.join("usage.json"), saved).unwrap();
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    let clock = worker.usage.as_ref().unwrap();
+    assert!(!clock.pending && clock.started);
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0);
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (1, 0, true), "the failed turn is the run's tally, marked incomplete: {run:?}");
+    assert!((run.cost_usd - 0.25).abs() < 1e-9, "the run keeps the recovered bill: {run:?}");
+    assert!((u.api_billed_usd - 1.25).abs() < 1e-9, "the bill is counted once in the project: {u:?}");
+    assert!(u.tokens_incomplete, "the project also says the failed turn's tokens are incomplete");
+
+    // A later successful turn appends instead of replacing or counting the recovered bill again.
     worker.record_usage(Some(&turn(0.1)));
     let u = ProjectUsage::read(&ws.root).known().unwrap();
     let run = u.last_run.as_ref().unwrap();
-    assert_eq!(worker.spend.unsaved_billed_usd, 0.0);
-    assert!(worker.usage.as_ref().unwrap().started);
-    assert_eq!((run.turns, run.tokens()), (1, 9), "the retried first turn replaces the stale tally");
-    assert!((u.api_billed_usd - 1.45).abs() < 1e-9, "the failed bill and the retried turn are counted once: {u:?}");
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (2, 9, true), "{run:?}");
+    assert!((run.cost_usd - 0.35).abs() < 1e-9, "the recovered bill and the later turn are counted once: {run:?}");
+    assert!((u.api_billed_usd - 1.35).abs() < 1e-9, "no double count in the project: {u:?}");
+}
+
+/// A reset that cannot be saved is returned, so a start can refuse rather than show the old line.
+#[test]
+fn a_failed_last_run_reset_is_returned() {
+    use craft_anything_engine::workspace::{USAGE_FILE, USAGE_VERSION};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let future = ProjectUsage { version: USAGE_VERSION + 1, last_run: Some(RunUsage::default()), ..ProjectUsage::default() };
+    std::fs::write(ws.root.join(USAGE_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+    let error = clear_last_run(&ws.root).unwrap_err();
+    assert!(error.message.contains("newer Craft Anything"), "{error:?}");
 }
 
 /// #2429: a coding agent's builder gets the project's own command limit when it set one lower than

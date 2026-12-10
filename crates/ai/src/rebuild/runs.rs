@@ -76,8 +76,9 @@ impl RunSet {
             );
         }
         // A new attempt must not show the previous run's Try again line, even when it is queued or
-        // refused before a builder turn. The same reset is in a direct `RebuildRun::start`.
-        clear_last_run(&ws.root);
+        // refused before a builder turn. The same reset is in a direct `RebuildRun::start`, and a
+        // failed reset refuses the attempt instead of leaving the old line saved.
+        clear_last_run(&ws.root)?;
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
@@ -302,6 +303,24 @@ mod tests {
                 "the next run receives the request, its display text and its pictures after the queue is gone"
             );
         }
+    }
+
+    /// A failed reset of the previous Try again line refuses the start before the starter runs.
+    #[test]
+    fn a_failed_last_run_reset_refuses_the_start() {
+        use craft_anything_engine::workspace::{USAGE_FILE, USAGE_VERSION};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let future = ProjectUsage { version: USAGE_VERSION + 1, last_run: Some(RunUsage::default()), ..ProjectUsage::default() };
+        std::fs::write(ws.root.join(USAGE_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(Box::new(|_, _, _| panic!("the starter must not run")));
+        let error = set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err();
+        assert!(error.message.contains("newer Craft Anything"), "{error:?}");
+        assert_eq!((set.active(), set.position(&ws.root)), (0, None), "nothing started or queued");
+        let direct = RebuildRun::start(&hub, ws, RunOptions::default());
+        assert!(matches!(direct, Err(e) if e.message.contains("newer Craft Anything")), "a direct start is refused too");
     }
 
     #[test]

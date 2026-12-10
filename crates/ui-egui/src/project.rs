@@ -323,6 +323,15 @@ impl CraftApp {
             self.load_asked(&ws);
         }
         self.workspace = Some(ws.clone());
+        // Reopening reads the usage saved since this app last showed the project. A run this app
+        // owns keeps its live clock and tally; an older saved read must not replace them.
+        let owned = self.runs.is_running(&root) || self.runs.position(&root).is_some();
+        let clock = self.usage.entry(root.clone()).or_insert_with(|| crate::usage::ProjectClock::load(&root));
+        if !owned {
+            self.last_run.remove(&root);
+            clock.since = None;
+            clock.read(&root);
+        }
         if remember {
             if !self.projects.iter().any(|p| p.root == ws.root) {
                 self.projects.insert(0, ws);
@@ -1393,7 +1402,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         app.state.screen = Screen::Home;
         return;
     };
-    // What its builds took and used, saved in the project: read once when it's first shown.
+    // What its builds took and used, saved in the project: loaded when it is first shown and
+    // refreshed when it is reopened by `open_workspace_mode`. A run this app owns keeps the live
+    // clock and tally; a stale saved read must not replace them.
     app.usage.entry(ws.root.clone()).or_insert_with(|| crate::usage::ProjectClock::load(&ws.root));
     let t = Tokens::get(ui.ctx());
     // The project's details sit on the right, where there's room for them beside a readable
@@ -3481,6 +3492,43 @@ mod tests {
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
         app.clear_last_run(&ws.root);
         assert!(last_run_words(&app, &ws.root).is_none(), "a new attempt forgets the saved line before it starts");
+    }
+
+    /// Reopening reads usage saved since the first show and drops a stale live tally; a run this
+    /// app owns would keep it.
+    #[test]
+    fn reopening_a_project_refreshes_its_saved_usage() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut old = RunUsage::default();
+        old.add_turn(1_000, 0, false, Some(0.1), false);
+        ProjectUsage::update(&ws.root, |u| {
+            u.work_ms = 1_000;
+            u.last_run = Some(old.clone());
+        })
+        .unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.usage.insert(ws.root.clone(), crate::usage::ProjectClock::load(&ws.root));
+        assert_eq!(app.usage[&ws.root].saved.work_ms, 1_000);
+
+        let mut newer = RunUsage::default();
+        newer.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| {
+            u.work_ms = 2_000;
+            u.last_run = Some(newer);
+        })
+        .unwrap();
+        app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&old));
+        app.open_workspace(ws.clone());
+
+        let clock = &app.usage[&ws.root];
+        assert_eq!(clock.saved.work_ms, 2_000, "the saved usage is read again");
+        assert!(clock.since.is_none(), "no run is owned now");
+        assert!(!app.last_run.contains_key(&ws.root), "the stale live tally is dropped");
+        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
     #[test]

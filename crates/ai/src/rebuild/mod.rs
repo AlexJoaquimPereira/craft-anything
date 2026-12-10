@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, ProjectUsage, RunUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -325,14 +325,14 @@ impl AnswerSender {
 
 /// A new attempt must not show the previous run's Try again line. Clear only a readable record
 /// with one; a missing or unreadable usage.json is left alone. Both `RunSet::start` and a direct
-/// `RebuildRun::start` call this before they can refuse the attempt.
-fn clear_last_run(root: &Path) {
-    if let Some(previous) = ProjectUsage::read(root).known()
-        && previous.last_run.is_some()
-        && let Err(e) = ProjectUsage::update(root, |u| u.last_run = None)
-    {
-        log::warn!("Couldn't clear the last run's usage in {}: {}", root.display(), e.message);
+/// `RebuildRun::start` call this before they can refuse the attempt. A reset that fails is
+/// returned, so the attempt is refused instead of starting with the old line still saved.
+fn clear_last_run(root: &Path) -> Result<(), ToolError> {
+    let Some(previous) = ProjectUsage::read(root).known() else { return Ok(()) };
+    if previous.last_run.is_none() {
+        return Ok(());
     }
+    ProjectUsage::update(root, |u| u.last_run = None)
 }
 
 impl RebuildRun {
@@ -340,7 +340,7 @@ impl RebuildRun {
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
         // The CLI and one-off callers come straight here, without a RunSet. Clear before any
         // refusal, so a start that can't begin doesn't show the last run's line.
-        clear_last_run(&ws.root);
+        clear_last_run(&ws.root)?;
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
@@ -434,7 +434,7 @@ impl RebuildRun {
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false }),
+            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending: false }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -696,6 +696,9 @@ struct UsageClock {
     /// This run has recorded a builder turn, so later turns add to its tally. Until then, the
     /// first turn replaces any tally a failed reset left behind.
     started: bool,
+    /// A builder turn's save failed and its part of the run's tally is still pending. Independent
+    /// of `started`: the failed turn may be the run's first turn or a later one.
+    pending: bool,
 }
 
 /// How often a long agent turn saves the time worked so far, so a crash loses little of it.
@@ -790,13 +793,26 @@ impl Worker {
     /// and the next save that works adds it (its tokens are lost, so the counts are marked incomplete).
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
-        let first_turn = matches!(turn, Some(AgentEvent::TurnDone { .. })) && !clock.started;
-        let clear_unstarted = turn.is_none() && !clock.started;
+        let pending = clock.pending;
+        let first_turn = matches!(turn, Some(AgentEvent::TurnDone { .. })) && !clock.started && !pending;
+        let clear_unstarted = turn.is_none() && !clock.started && !pending;
         let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         clock.since = Instant::now();
         let unsaved = self.spend.unsaved_billed_usd;
         let saved = ProjectUsage::update(&clock.root, |u| {
             u.work_ms = u.work_ms.saturating_add(ms);
+            if pending {
+                // A failed turn's bill is recovered before a current turn, so the run tally keeps
+                // it and a current TurnDone appends instead of replacing it. Its tokens were lost
+                // with the failed save, so the tally says the counts are incomplete. If no turn of
+                // this run was saved yet, this failed turn is its first: drop an older run's line.
+                if !clock.started {
+                    u.last_run = None;
+                }
+                let run = u.last_run.get_or_insert_with(RunUsage::default);
+                run.add_turn(0, 0, true, (unsaved > 0.0).then_some(unsaved), false);
+                u.tokens_incomplete = true;
+            }
             if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
                 u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
             } else if clear_unstarted {
@@ -807,17 +823,26 @@ impl Worker {
             if unsaved > 0.0 {
                 u.add_turn(0, 0, Some(unsaved), false);
                 u.tokens_incomplete = true;
+                if !pending {
+                    // A bill without a pending turn still belongs in the run tally once.
+                    let run = u.last_run.get_or_insert_with(RunUsage::default);
+                    run.add_turn(0, 0, true, Some(unsaved), false);
+                }
             }
         });
         match saved {
             Ok(()) => {
                 self.spend.unsaved_billed_usd = 0.0;
-                if first_turn {
+                clock.pending = false;
+                if first_turn || pending {
                     clock.started = true;
                 }
             }
             Err(e) => {
                 log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);
+                if matches!(turn, Some(AgentEvent::TurnDone { .. })) {
+                    clock.pending = true;
+                }
                 self.spend.unsaved_billed_usd += turn.map_or(0.0, spending::billed_in);
             }
         }
