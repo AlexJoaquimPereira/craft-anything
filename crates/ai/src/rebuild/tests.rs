@@ -560,6 +560,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -708,6 +709,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -1819,6 +1821,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -2030,6 +2033,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -3573,6 +3577,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
     }
 }
 
@@ -3625,6 +3630,31 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     worker.record_usage(None);
 
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
+}
+
+/// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
+/// Settings, and the Settings one when it set none.
+#[test]
+fn a_coding_agents_builder_gets_the_projects_command_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "A thing", craft_anything_engine::workspace::TargetRef::None).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let w = check_worker(&ws, false);
+    let settings = w.engine.session().settings.build.command_limit();
+    assert_eq!(w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit, settings, "none of its own: the Settings one");
+    ws.manifest.command_limit_minutes = Some(5);
+    let own = w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit;
+    assert!(own < settings, "its own lower one: {own:?} against {settings:?}");
 }
 
 #[cfg(unix)]
@@ -4226,6 +4256,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4271,6 +4302,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4312,6 +4344,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4473,6 +4506,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4540,6 +4574,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4791,6 +4826,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -4933,6 +4969,9 @@ fn a_new_project_gets_the_settings_it_started_with() {
     assert_eq!(ws.manifest.builder.as_deref(), Some("Claude"), "the picked builder is written");
     assert!(ws.manifest.generate_assets, "the asset choice is written");
     assert_eq!(ws.manifest.asset_budget_usd, session.settings.assets.budget(), "the budget comes from settings");
+    let limit = ws.manifest.build_budget();
+    assert!(limit.is_some() && limit == session.settings.build.spending_limit(), "the build spending limit comes from settings: {limit:?}");
+    assert_eq!(ws.manifest.limits_to_tell, Some(craft_anything_engine::workspace::LimitsToTell::New), "its first build names its limits first");
     assert_eq!(ws.manifest.request, "A game");
 }
 
@@ -5250,6 +5289,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5308,6 +5348,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5377,6 +5418,7 @@ fn the_builders_conversation_travels_with_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5457,6 +5499,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
         assets: false,
         usage: None,
         self_check: None,
@@ -5553,6 +5596,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
+            spend: Default::default(),
             assets: false,
             usage: None,
             self_check: None,

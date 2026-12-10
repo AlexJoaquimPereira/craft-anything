@@ -333,6 +333,8 @@ pub enum Done {
         id: String,
         shown: String,
         result: Result<String, ToolError>,
+        /// It picked "Start, and use these for every new project" on a limits card.
+        every_new_project: bool,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -516,6 +518,17 @@ struct FirstFrames {
     done: Box<dyn FnOnce() + Send>,
 }
 
+/// Why the renderer chosen in Settings isn't used this start (Windows; the app's start decides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererSetAside {
+    /// The start before this one used it and never opened its window.
+    JustFailed,
+    /// An earlier start with it never opened its window, and it is still the choice.
+    Failed,
+    /// This start couldn't keep a note of what it drew with, so the choice is set aside.
+    NotRecorded,
+}
+
 pub struct CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: updates::Updates,
@@ -526,6 +539,9 @@ pub struct CraftApp {
     pub settings: Settings,
     /// Run once after the first frames have been drawn and shown (see [`CraftApp::after_first_frames`]).
     first_frames: Option<FirstFrames>,
+    /// The renderer chosen in Settings that this start set aside, as a start with it never opened
+    /// the window (Windows; see [`CraftApp::renderer_choice_set_aside`]).
+    pub(crate) renderer_set_aside: Option<(craft_anything_engine::settings::RendererChoice, RendererSetAside)>,
     /// Write settings to disk (off in tests and snapshots).
     pub persist: bool,
     /// Never open native dialogs (tests and snapshots).
@@ -701,6 +717,9 @@ pub struct CraftApp {
     roles_floor: u64,
     /// A website sign-in window open from Make (one at a time; Start waits for it).
     pub signing_in: Option<u64>,
+    /// A change to the open project's build limits still being saved, by its tool: its control
+    /// waits for it, so the last choice is the one saved (two jobs could finish in either order).
+    pub(crate) limit_jobs: std::collections::HashMap<&'static str, u64>,
     /// The site Make last asked about (its sign-in key) and whether a sign-in is saved for it:
     /// read from disk once, not every frame, and read again after any job or chat tool ends.
     sign_in_known: Option<(String, bool)>,
@@ -748,6 +767,7 @@ impl CraftApp {
             state: UiState::default(),
             settings,
             first_frames: None,
+            renderer_set_aside: None,
             persist: true,
             headless: false,
             #[cfg(target_os = "macos")]
@@ -835,6 +855,7 @@ impl CraftApp {
             saving: None,
             creating: None,
             signing_in: None,
+            limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
             chat_jobs: Vec::new(),
             asking: Default::default(),
@@ -882,6 +903,26 @@ impl CraftApp {
     /// a graphics driver that crashes while presenting does so after that (#74).
     pub fn after_first_frames(&mut self, done: impl FnOnce() + Send + 'static) {
         self.first_frames = Some(FirstFrames { drawn: 0, done: Box::new(done) });
+    }
+
+    /// Windows, at start: the renderer `chosen` in Settings isn't used this start, for `why`, and the
+    /// window draws as Automatic would. Settings says so beside the choice; when it is news (the
+    /// start before this one failed with it, or its mark couldn't be saved) it is also said here.
+    pub fn renderer_choice_set_aside(&mut self, chosen: craft_anything_engine::settings::RendererChoice, why: RendererSetAside) {
+        self.renderer_set_aside = Some((chosen, why));
+        let renderer = tr(chosen.title());
+        let said = match why {
+            RendererSetAside::Failed => return,
+            RendererSetAside::JustFailed => i18n::trf(
+                "The window couldn't open with {renderer}, the renderer chosen in Settings, so Craft Anything draws it as Automatic would until you choose another one in Settings › General and start Craft Anything again.",
+                &[("renderer", &renderer)],
+            ),
+            RendererSetAside::NotRecorded => i18n::trf(
+                "Your choice of {renderer} in Settings was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open. The window draws as Automatic would until that note can be saved.",
+                &[("renderer", &renderer)],
+            ),
+        };
+        self.toast(said, true);
     }
 
     /// Restore remembered preferences.
@@ -1297,7 +1338,13 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
+            (
+                "project_assets_budget"
+                | "project_assets_allow"
+                | craft_anything_engine::tools::project_tools::BUILD_BUDGET_TOOL
+                | craft_anything_engine::tools::project_tools::COMMAND_LIMIT_TOOL,
+                Ok(_),
+            ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
@@ -2004,6 +2051,7 @@ impl CraftApp {
         if self.creating == Some(job) {
             self.creating = None;
         }
+        self.limit_jobs.retain(|_, id| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
         }
@@ -2094,7 +2142,7 @@ impl CraftApp {
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
-            Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
+            Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
             Done::Tool { tool, params, route, result, detach_workspace, detached_no_target } => {
@@ -2166,7 +2214,16 @@ impl CraftApp {
                 self.agent_connections.insert(name, Some(result));
             }
             Done::Backends(snapshot) => {
-                self.apply_backends(snapshot, job, roles_saved);
+                // An agent app found by an earlier look isn't saved: with nothing set up that can
+                // build, look again, or "Automatic (Claude Code)" from setup is gone after a restart.
+                // Not when an agent app is saved: one the person turned off stays off.
+                if self.apply_backends(snapshot, job, roles_saved)
+                    && self.detected.is_none()
+                    && !self.can_build()
+                    && !self.backends.iter().any(|b| b.kind == craft_anything_ai::BackendKind::AgentCli)
+                {
+                    self.detect_backends();
+                }
             }
             Done::BackendKeys { request, keys } => {
                 if request == self.backend_keys_request {
@@ -2593,7 +2650,7 @@ impl CraftApp {
         let mut dismiss = None;
         // Where each card keeps room for its close button.
         let mut close_at = Vec::with_capacity(self.state.toasts.len());
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, titlebar::HEIGHT + theme::space::SM))
             .interactable(false)
@@ -2638,7 +2695,7 @@ impl CraftApp {
                 }
             });
         for (i, slot) in close_at {
-            egui::Area::new(egui::Id::new(("toast-close", i))).order(egui::Order::Tooltip).fixed_pos(slot.min).show(ctx, |ui| {
+            egui::Area::new(egui::Id::unique(("toast-close", i))).order(egui::Order::Tooltip).fixed_pos(slot.min).show(ctx, |ui| {
                 if icons::button(ui, "x", theme::ControlSize::Small, false, "Dismiss").clicked() {
                     dismiss = Some(i);
                 }
@@ -2658,7 +2715,7 @@ impl CraftApp {
         }
         let t = theme::Tokens::get(ctx);
         let rect = ctx.content_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
         painter.rect_filled(rect, 0.0, t.shadow);
         let inner = rect.shrink(40.0);
         painter.rect_stroke(inner, t.radius_lg, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
@@ -3188,6 +3245,42 @@ mod backend_snapshot_tests {
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["New"]);
         app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(11, "Newer")) });
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Newer"]);
+    }
+
+    /// The coding agent setup found is only remembered while the app runs. After a restart, a
+    /// backends read with nothing that can build looks on this computer again; one with a builder
+    /// set up doesn't.
+    #[test]
+    fn a_restart_with_nothing_set_up_looks_for_coding_agents_again() {
+        let snapshot = |read: u64, backends: Vec<BackendConfig>| {
+            Done::Backends(BackendSnapshot {
+                read,
+                backends,
+                builder: None,
+                extractor: None,
+                options: Default::default(),
+                replaced: Default::default(),
+                missing_key: Default::default(),
+            })
+        };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.detected = None;
+        app.detecting = false;
+        let agent = BackendConfig {
+            name: "Fixture agent".into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        app.handle_done(jobs::Finished { job: 1, result: Ok(snapshot(10, vec![agent.clone()])) });
+        assert!(!app.detecting, "a builder that is set up needs no look");
+        let off = BackendConfig { enabled: false, ..agent };
+        app.handle_done(jobs::Finished { job: 2, result: Ok(snapshot(11, vec![off])) });
+        assert!(!app.detecting, "an agent app the person turned off isn't looked for and offered again");
+        app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(12, Vec::new())) });
+        assert!(app.detecting, "nothing set up can build: look for coding agents again");
     }
 
     /// #2341: opening a file (`open_path`) or website (`run_tool("web_site_open", Route::Chat)`)
