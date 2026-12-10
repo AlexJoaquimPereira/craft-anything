@@ -398,7 +398,7 @@ mod tests {
         // Stale `Done::Projects` snapshot arriving after "Stop listing" must not put the unlisted
         // folder's project back into `app.projects`, while still keeping listed projects visible.
         app.remove_project_folder(&ws.root);
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects(vec![ws.clone(), listed_ws.clone()])) });
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![ws.clone(), listed_ws.clone()], active: None }) });
         assert!(!app.projects.iter().any(|p| p.root == ws.root), "stale Done::Projects snapshot must not re-add unlisted project");
         assert!(app.projects.iter().any(|p| p.root == listed_ws.root), "still-listed project remains in sidebar");
     }
@@ -417,7 +417,24 @@ mod tests {
         disk.set_person(|m| m.note = "fresh".into()).unwrap();
         let refreshed = Workspace::open(&ws.root).unwrap();
 
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects(vec![refreshed])) });
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![refreshed], active: Some(Box::new(ws.clone())) }) });
         assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "fresh", "Done::Projects refreshes the open workspace");
+    }
+
+    /// A refresh that began before the active workspace changed must not replace that change.
+    #[test]
+    fn done_projects_rejects_a_snapshot_taken_before_the_active_workspace_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        let snapshot = ws.clone();
+        let mut changed = ws.clone();
+        changed.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        app.workspace = Some(changed);
+        let stale = ws.clone();
+
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(snapshot)) }) });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.asset_budget_usd, 42.0, "the changed active workspace isn't replaced by the older read");
     }
 }

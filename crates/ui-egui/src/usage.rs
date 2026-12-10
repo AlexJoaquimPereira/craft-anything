@@ -199,25 +199,30 @@ pub fn token_total(u: &ProjectUsage, units: bool) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct RunTally {
     run: RunUsage,
-    /// When the live tally last took a turn, for deciding whether it is ahead of the saved
-    /// `usage.json` record after a reopen. A tally read from disk has no live time.
-    updated: Option<std::time::SystemTime>,
+    /// The saved latest-run revision this tally was built from; `None` for a tally read from
+    /// disk, which must not be preferred over a newer saved record.
+    revision: Option<u64>,
 }
 
 impl RunTally {
     pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
         self.run.add_turn(input, output, tokens_unknown, cost_usd, estimate);
-        self.updated = Some(std::time::SystemTime::now());
+    }
+
+    /// Add a live turn and remember the saved revision the run's usage was at when it arrived.
+    pub fn add_turn_at(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, revision: Option<u64>) {
+        self.add_turn(input, output, tokens_unknown, cost_usd, estimate);
+        self.revision = revision;
     }
 
     /// The line for a run whose tally was saved in usage.json, after an app restart.
     pub fn from_saved(run: &RunUsage) -> Self {
-        Self { run: run.clone(), updated: None }
+        Self { run: run.clone(), revision: None }
     }
 
-    /// When this live tally last took a turn; `None` for one read from disk.
-    pub fn updated(&self) -> Option<std::time::SystemTime> {
-        self.updated
+    /// The saved revision this live tally belongs to; `None` for one read from disk.
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
     }
 
     /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.

@@ -51,6 +51,8 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
         RunEvent::Agent(AgentEvent::Output { .. }) => {}
         // For the raw stream only (#547).
         RunEvent::Agent(AgentEvent::Raw { .. }) => {}
+        // Usage ordering beside the conversation; not a feed row.
+        RunEvent::UsageSaved { .. } => {}
         RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {
             end_stream(feed);
             feed.push(FeedItem::Error { message: message.clone(), remediation: remediation.clone(), log: log.clone() });

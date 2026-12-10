@@ -271,6 +271,7 @@ impl Activity {
                 new.push((result, format!("Check {}: {}", c.check, c.note)));
             }
             RunEvent::Preview(url) => new.push((LineKind::Note, format!("Preview at {url}"))),
+            RunEvent::UsageSaved { .. } => {}
             RunEvent::Finished { ok, message, paused } => {
                 state.going.clear();
                 new.push((if *ok || *paused { LineKind::Stage } else { LineKind::Problem }, message.clone()));

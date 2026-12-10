@@ -66,7 +66,8 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 impl CraftApp {
     pub fn refresh_projects(&mut self) {
         let locations = self.settings.project_locations();
-        self.jobs.spawn("Read projects", false, move |_| Ok(Done::Projects(Workspace::list_in(&locations))));
+        let active = self.workspace.clone().map(Box::new);
+        self.jobs.spawn("Read projects", false, move |_| Ok(Done::Projects { projects: Workspace::list_in(&locations), active }));
     }
 
     /// The open project is building or waiting its turn.
@@ -255,6 +256,7 @@ impl CraftApp {
     /// show it before the next usage read.
     fn clear_last_run(&mut self, root: &Path) {
         self.last_run.remove(root);
+        self.usage_revision.remove(root);
         if let Some(clock) = self.usage.get_mut(root) {
             clock.saved.last_run = None;
         }
@@ -339,15 +341,16 @@ impl CraftApp {
         let owned = self.runs.is_running(&root) || self.runs.position(&root).is_some();
         let clock = self.usage.entry(root.clone()).or_insert_with(|| crate::usage::ProjectClock::load(&root));
         if !owned {
-            // Keep a live tally that is newer than usage.json: its save may not have landed yet.
-            // A newer saved record belongs to another attempt and replaces the stale live one.
-            let saved = std::fs::metadata(root.join(craft_anything_engine::workspace::USAGE_FILE)).and_then(|m| m.modified()).ok();
-            let live_is_newer = self.last_run.get(&root).and_then(crate::usage::RunTally::updated).is_some_and(|at| saved.is_none_or(|saved| at > saved));
-            if !live_is_newer {
-                self.last_run.remove(&root);
-            }
+            // Read the saved record first, then keep a live tally only when it was built from that
+            // same saved revision. A delayed event from an older attempt carries its old revision,
+            // so a newer external save wins; an unsaved turn from the same attempt keeps it.
             clock.since = None;
             clock.read(&root);
+            let saved_revision = clock.saved.last_run_revision();
+            let live_revision = self.last_run.get(&root).and_then(crate::usage::RunTally::revision);
+            if !live_revision.is_some_and(|live| live == saved_revision) {
+                self.last_run.remove(&root);
+            }
         }
         if remember {
             if !self.projects.iter().any(|p| p.root == ws.root) {
@@ -648,9 +651,20 @@ impl CraftApp {
                 }
                 RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
                     clock.saved_again(root, true);
+                    let revision = self.usage_revision.get(root).copied().unwrap_or_else(|| clock.saved.last_run_revision());
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
                     self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
-                    self.last_run.entry(root.clone()).or_default().add_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate);
+                    self.last_run.entry(root.clone()).or_default().add_turn_at(
+                        *input_tokens,
+                        *output_tokens,
+                        *tokens_unknown,
+                        *cost_usd,
+                        *cost_is_estimate,
+                        Some(revision),
+                    );
+                }
+                RunEvent::UsageSaved { revision } => {
+                    self.usage_revision.insert(root.clone(), *revision);
                 }
                 // A run's first event is its first step: the clock starts there.
                 _ if !clock.working() => clock.saved_again(root, true),
@@ -3037,6 +3051,28 @@ mod tests {
         assert_eq!(h.state().workspace.as_ref().and_then(|w| w.manifest.command_limit_minutes), Some(480), "and the saved value is shown");
     }
 
+    /// A projects refresh that began before a build was called done must not put its older
+    /// Stopped snapshot back over the saved Ready status.
+    #[test]
+    fn a_stale_projects_refresh_does_not_undo_a_build_finish() {
+        use craft_anything_engine::{CallOptions, Caller};
+
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        ws.set_status(Status::Stopped, "Paused.").unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let params = serde_json::json!({"project": ws.root});
+        app.open_workspace(ws.clone());
+        let stale_active = Some(Box::new(app.workspace.clone().unwrap()));
+        let result = app.engine.call("project_build_finish", params.clone(), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        app.acted(0, "project_build_finish", &params, Ok(result));
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.status, Status::Ready);
+
+        let stale_project = ws.clone();
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![stale_project], active: stale_active }) });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.status, Status::Ready, "the stale refresh must not undo the finish");
+    }
+
     #[test]
     fn calling_a_build_done_during_loading_displays_the_saved_completion_once() {
         use craft_anything_engine::{CallOptions, Caller};
@@ -3551,23 +3587,62 @@ mod tests {
     /// A newer saved attempt replaces a live tally left from an earlier attempt.
     #[test]
     fn reopening_replaces_a_live_tally_with_a_newer_saved_attempt() {
-        use craft_anything_engine::workspace::{ProjectUsage, RunUsage, USAGE_FILE};
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
 
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut old = RunUsage::default();
+        old.add_turn(5, 5, false, Some(0.5), false);
+        let old_revision = ProjectUsage::update(&ws.root, |u| u.last_run = Some(old)).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         let mut live = crate::usage::RunTally::default();
-        live.add_turn(5, 5, false, Some(0.5), false);
+        live.add_turn_at(5, 5, false, Some(0.5), false, Some(old_revision));
         app.last_run.insert(ws.root.clone(), live);
 
         let mut saved = RunUsage::default();
         saved.add_turn(9_000, 3_000, false, Some(0.25), false);
-        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
-        let usage = std::fs::OpenOptions::new().write(true).open(ws.root.join(USAGE_FILE)).unwrap();
-        usage.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+        let saved_revision = ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+        assert_ne!(old_revision, saved_revision);
 
         app.open_workspace(ws.clone());
         assert!(!app.last_run.contains_key(&ws.root), "the newer saved attempt replaces the stale live tally");
+        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+    }
+
+    /// A delayed TurnDone from an older attempt cannot supersede newer saved usage.
+    #[test]
+    fn reopening_rejects_a_delayed_turn_done_from_an_older_attempt() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut old = RunUsage::default();
+        old.add_turn(5, 5, false, Some(0.5), false);
+        let old_revision = ProjectUsage::update(&ws.root, |u| u.last_run = Some(old)).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { revision: old_revision }));
+        app.conversation_jobs.bookkeeping.push((
+            ws.root.clone(),
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 7,
+                output_tokens: 2,
+                tokens_unknown: false,
+                cost_usd: Some(0.01),
+                cost_is_estimate: false,
+            }),
+        ));
+
+        let mut saved = RunUsage::default();
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        let saved_revision = ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+        assert_ne!(old_revision, saved_revision);
+
+        app.open_workspace(ws.clone());
+        app.poll_run();
+        assert!(!app.last_run.contains_key(&ws.root), "the delayed old event doesn't supersede newer saved usage");
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
@@ -3612,13 +3687,14 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
         let mut saved = RunUsage::default();
         saved.add_turn(9_000, 3_000, false, Some(0.25), false);
-        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+        let saved_revision = ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
 
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.workspace = Some(ws.clone());
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&live));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { revision: saved_revision }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3690,10 +3766,11 @@ mod tests {
         app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
         let mut saved = RunUsage::default();
         saved.add_turn(9_000, 3_000, false, Some(0.25), false);
-        ProjectUsage::update(&b.root, |u| u.last_run = Some(saved)).unwrap();
+        let saved_revision = ProjectUsage::update(&b.root, |u| u.last_run = Some(saved)).unwrap();
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(b.root.clone(), crate::usage::RunTally::from_saved(&live));
+        app.conversation_jobs.bookkeeping.push((b.root.clone(), RunEvent::UsageSaved { revision: saved_revision }));
         fake.finish(&a.root);
         app.workspace = Some(a.clone());
 

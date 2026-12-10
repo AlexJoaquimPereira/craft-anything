@@ -763,6 +763,25 @@ impl RunUsage {
         }
     }
 
+    /// A stable revision of this run tally's content. The UI uses it to tell a live tally from
+    /// the same attempt (its save may not have landed yet) apart from a newer attempt's saved one.
+    pub fn revision(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut feed = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        feed(u64::from(self.turns));
+        feed(self.input_tokens);
+        feed(self.output_tokens);
+        feed(u64::from(self.tokens_incomplete));
+        feed(self.cost_usd.to_bits());
+        feed(self.api_billed_usd.to_bits());
+        feed(u64::from(self.priced));
+        feed(u64::from(self.unpriced));
+        hash
+    }
+
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -912,9 +931,15 @@ impl ProjectUsage {
         }
     }
 
+    /// The revision of the saved latest-run tally, for ordering a live UI tally against it.
+    pub fn last_run_revision(&self) -> u64 {
+        self.last_run.as_ref().map_or(0, RunUsage::revision)
+    }
+
     /// Change the saved usage (the run's job). A file from a newer Craft Anything, or one that
-    /// can't be read, is left alone: writing over it would lose what it counted.
-    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<(), ToolError> {
+    /// can't be read, is left alone: writing over it would lose what it counted. Returns the
+    /// revision of the saved latest-run tally after the change.
+    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<u64, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mut u) = ProjectUsage::read(root).known() else {
             return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
@@ -926,7 +951,8 @@ impl ProjectUsage {
         f(&mut u);
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&root.join(USAGE_FILE), &json)
+        write_atomic(&root.join(USAGE_FILE), &json)?;
+        Ok(u.last_run_revision())
     }
 
     /// Set an unreadable usage.json aside as [`USAGE_SET_ASIDE`] and start counting again, so the
@@ -2422,6 +2448,21 @@ mod tests {
         assert_eq!(upgraded.version, USAGE_VERSION);
         assert!(upgraded.last_run.is_none(), "an older record has no run to show");
         assert!(upgraded.restarted, "the version 2 field is kept");
+    }
+
+    /// A saved run revision moves with the latest run's tally, not with project totals.
+    #[test]
+    fn a_usage_revision_tracks_only_the_latest_run_tally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = RunUsage::default();
+        first.add_turn(10, 5, false, Some(0.25), false);
+        let revision = ProjectUsage::update(dir.path(), |u| u.last_run = Some(first.clone())).unwrap();
+        let same = ProjectUsage::update(dir.path(), |u| u.work_ms += 1_000).unwrap();
+        assert_eq!(revision, same, "project totals don't change the run revision");
+        let mut second = first;
+        second.add_turn(7, 2, true, None, false);
+        let changed = ProjectUsage::update(dir.path(), |u| u.last_run = Some(second)).unwrap();
+        assert_ne!(revision, changed);
     }
 
     /// A build turn is part of the latest run; a question's turn is only a project total.

@@ -85,6 +85,8 @@ pub enum RunEvent {
     Step { step: Step, text: String },
     /// Something from the coding agent (text, tool calls, errors).
     Agent(AgentEvent),
+    /// The run saved usage.json; `revision` identifies the saved latest-run tally.
+    UsageSaved { revision: u64 },
     /// A note the person added while it worked, now read by the agent (as the feed shows it),
     /// with the pictures attached to it (their copies in the project).
     Note { shown: String, pictures: Vec<PathBuf> },
@@ -332,7 +334,7 @@ fn clear_last_run(root: &Path) -> Result<(), ToolError> {
     if previous.last_run.is_none() {
         return Ok(());
     }
-    ProjectUsage::update(root, |u| u.last_run = None)
+    ProjectUsage::update(root, |u| u.last_run = None).map(|_| ())
 }
 
 impl RebuildRun {
@@ -831,12 +833,13 @@ impl Worker {
             }
         });
         match saved {
-            Ok(()) => {
+            Ok(revision) => {
                 self.spend.unsaved_billed_usd = 0.0;
                 clock.pending = false;
                 if first_turn || pending {
                     clock.started = true;
                 }
+                self.emit(RunEvent::UsageSaved { revision });
             }
             Err(e) => {
                 log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);

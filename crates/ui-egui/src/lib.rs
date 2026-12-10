@@ -308,8 +308,11 @@ pub enum Done {
         /// draft edited while the SSH check runs is newer than this and must not be cleared.
         submitted_command: Option<String>,
     },
-    /// The projects folder was listed.
-    Projects(Vec<craft_anything_engine::workspace::Workspace>),
+    /// The projects folder was listed, with the active workspace it saw when the read began.
+    Projects {
+        projects: Vec<craft_anything_engine::workspace::Workspace>,
+        active: Option<Box<craft_anything_engine::workspace::Workspace>>,
+    },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
@@ -634,6 +637,9 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The latest usage save revision a run reported, kept so a late TurnDone carries the
+    /// revision from when the run saved it, not when the UI received the event.
+    usage_revision: std::collections::HashMap<PathBuf, u64>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
@@ -821,6 +827,7 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            usage_revision: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
             projects: Vec::new(),
@@ -2127,23 +2134,30 @@ impl CraftApp {
         };
         match done {
             Done::Nothing => {}
-            Done::Projects(mut p) => {
-                p.retain(|w| self.settings.lists_project(&w.root));
+            Done::Projects { mut projects, active } => {
+                projects.retain(|w| self.settings.lists_project(&w.root));
                 if let Some(ws) = &self.workspace
                     && self.settings.lists_project(&ws.root)
-                    && !p.iter().any(|w| w.root == ws.root)
+                    && !projects.iter().any(|w| w.root == ws.root)
                 {
-                    p.insert(0, ws.clone());
+                    projects.insert(0, ws.clone());
                 }
-                // The refreshed read is the active project's newest manifest. Keep it so a
-                // reopen doesn't put the older in-memory copy back; an unlisted active project
-                // stays as it is.
-                if let Some(active) = self.workspace.as_ref().map(|ws| ws.root.clone())
-                    && let Some(refreshed) = p.iter().find(|w| w.root == active).cloned()
+                // Only take the refreshed active project when it still matches the workspace the
+                // read began with. A person-field change such as a budget through
+                // `try_set_person` may not move `manifest.updated_ms`, so compare the workspace
+                // itself; an unlisted active project stays as it is.
+                let unchanged = match (active.as_deref(), &self.workspace) {
+                    (Some(snapshot), Some(current)) => snapshot == current,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if unchanged
+                    && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                    && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
                 {
                     self.workspace = Some(refreshed);
                 }
-                self.projects = p;
+                self.projects = projects;
                 self.refresh_pins();
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
