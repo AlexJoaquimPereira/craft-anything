@@ -307,6 +307,10 @@ impl CraftApp {
     pub(crate) fn open_workspace_mode(&mut self, ws: Workspace, remember: bool) {
         let root = ws.root.clone();
         let same = self.workspace.as_ref().is_some_and(|w| w.root == ws.root);
+        // Events so far go to the project they belong to before the screen changes. Do this
+        // before dropping a finished run's live tally below, so a pending bookkeeping TurnDone
+        // is counted in session usage and in the complete run tally first.
+        self.poll_run();
         if !same {
             // What was typed here stays with this project; the next one's comes back.
             let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
@@ -316,8 +320,6 @@ impl CraftApp {
                 self.state.unsent.insert(old.root.clone(), typed);
             }
             (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&ws.root).unwrap_or_default();
-            // Events so far go to the project they belong to before the screen changes.
-            self.poll_run();
             self.preview = None;
             self.read_conversation(&ws);
             self.load_asked(&ws);
@@ -3560,6 +3562,42 @@ mod tests {
         assert!(app.usage[&ws.root].since.is_some(), "the live timer is kept");
         assert!(app.last_run.contains_key(&ws.root), "the live tally is kept");
         app.runs.stop_all();
+    }
+
+    /// Pending completion bookkeeping is counted before a finished run's live tally is dropped,
+    /// so the session sees the turn once and the complete saved total is shown.
+    #[test]
+    fn reopening_processes_pending_completion_before_dropping_the_live_tally() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut saved = RunUsage::default();
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        let mut live = RunUsage::default();
+        live.add_turn(5, 5, false, Some(0.5), false);
+        app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&live));
+        app.conversation_jobs.bookkeeping.push((
+            ws.root.clone(),
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 7,
+                output_tokens: 2,
+                tokens_unknown: false,
+                cost_usd: Some(0.01),
+                cost_is_estimate: false,
+            }),
+        ));
+
+        app.open_workspace(ws.clone());
+        app.poll_run();
+        assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (7, 2), "the bookkeeping turn is counted once");
+        assert!(!app.last_run.contains_key(&ws.root), "the finished run's live tally is dropped after bookkeeping");
+        assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
     #[test]
