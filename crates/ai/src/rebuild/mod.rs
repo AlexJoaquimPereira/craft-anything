@@ -782,8 +782,8 @@ fn refuse_deep_session_reuse_in_clean_room(ws: &Workspace, model: &str, args: &[
 impl Worker {
     /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
     /// to the project's usage.json. A question can add its own cost at the same time; a failure is
-    /// logged and the build carries on. Returns whether it was saved (true when the run keeps no
-    /// record, as in tests).
+    /// logged and the build carries on. A run that keeps no record (as in tests) returns without
+    /// writing.
     ///
     /// Each save adds its own turn to the file, so what a key was billed for a turn whose save
     /// failed is kept in [`spending::SpendWatch::unsaved_billed_usd`]: the spending limit counts it,

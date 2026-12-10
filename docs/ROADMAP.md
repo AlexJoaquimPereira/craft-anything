@@ -526,7 +526,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [x] The Try again line is kept in memory only: after a restart the error card has no line, and
       the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 3 keeps
       `last_run`; build turns add to it, a question does not, a new attempt clears it, the app
-      reads it after a restart, and `project_show` exposes it
+      reads it after a restart, and `project_show` exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever
       running a build isn't caught by the stops above. Decided: each project gets a spending
       limit for builds billed to an API key, on by default at $10. Subscription and local-model

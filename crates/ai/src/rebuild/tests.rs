@@ -3632,6 +3632,49 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
 }
 
+/// A failed first save keeps the turn's key bill and still replaces the previous run's tally
+/// when the retried save works.
+#[test]
+fn a_failed_first_save_keeps_the_bill_and_retries_the_run_tally() {
+    use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| {
+        u.add_turn(100, 50, Some(1.0), false);
+        u.last_run = Some(stale);
+    })
+    .unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false });
+    worker.spend.unsaved_billed_usd = 0.25;
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn(0.1)));
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.35, "the failed turn's bill is kept");
+    assert!(!worker.usage.as_ref().unwrap().started, "the failed save isn't a started run");
+
+    std::fs::write(ws.root.join("usage.json"), saved).unwrap();
+    worker.record_usage(Some(&turn(0.1)));
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0);
+    assert!(worker.usage.as_ref().unwrap().started);
+    assert_eq!((run.turns, run.tokens()), (1, 9), "the retried first turn replaces the stale tally");
+    assert!((u.api_billed_usd - 1.45).abs() < 1e-9, "the failed bill and the retried turn are counted once: {u:?}");
+}
+
 /// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
 /// Settings, and the Settings one when it set none.
 #[test]
