@@ -3531,6 +3531,37 @@ mod tests {
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
+    /// Reopening while this app owns the run keeps the live clock and tally, not the saved read.
+    #[test]
+    fn reopening_a_project_keeps_a_live_runs_usage() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+
+        let mut live = RunUsage::default();
+        live.add_turn(5, 5, false, Some(0.5), false);
+        app.usage.insert(
+            ws.root.clone(),
+            crate::usage::ProjectClock {
+                saved: ProjectUsage { work_ms: 111, ..ProjectUsage::default() },
+                since: Some(std::time::Instant::now()),
+                unreadable: false,
+            },
+        );
+        app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&live));
+        ProjectUsage::update(&ws.root, |u| u.work_ms = 999).unwrap();
+
+        app.open_workspace(ws.clone());
+        assert_eq!(app.usage[&ws.root].saved.work_ms, 111, "the live clock isn't replaced");
+        assert!(app.usage[&ws.root].since.is_some(), "the live timer is kept");
+        assert!(app.last_run.contains_key(&ws.root), "the live tally is kept");
+        app.runs.stop_all();
+    }
+
     #[test]
     fn a_queued_start_failure_is_not_replaced_by_a_previous_runs_snapshot() {
         use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
