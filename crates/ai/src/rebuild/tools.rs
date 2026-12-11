@@ -94,7 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: QUESTION_TOOL,
             title: "Ask about a build",
-            summary: "Ask a question about a project's build (\"where are the latest files?\", \"why this engine?\") without starting a build or a round, and without changing anything. Claude Code answers from a copy of the builder's own session, which isn't kept, reading files only (none in Clean room); an AI with an API key answers with the tools that change nothing. Other coding agents are refused. Safe while a build runs: it doesn't interrupt it. Returns the answer, how it was answered and its cost, and keeps it in the project (`rebuild_questions_list`).",
+            summary: "Ask a question about a project's build (\"where are the latest files?\", \"why this engine?\") without starting a build or a round, and without changing anything. Claude Code answers from a copy of the builder's own session, which isn't kept, reading files only (none in Clean room); an AI with an API key answers with the tools that change nothing. Other coding agents are refused. Safe while a build runs: it doesn't interrupt it. Returns the answer, how it was answered and its cost, and keeps it in the project (`rebuild_questions_list`); `usage_not_kept` says why when the cost couldn't be added to the project's usage.",
             beginner: "Asks about what was made, without changing it.",
             toolset: Toolset::Projects,
             effects: Effects::LAUNCHES_PROCESS.union(Effects::ACCESSES_NETWORK),
@@ -312,23 +312,49 @@ fn rebuild_question_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let answered =
         super::question::ask(&AiHub::new(engine), &settings, Some(crate::failure_log::dir_in(&ctx.session.config_dir())), &ws, &p.question, &ctx.cancel)?;
     let question = p.question.trim();
-    let from_session = answered.from == super::question::AnsweredFrom::BuildersSession;
-    let asked = AskedQuestion {
-        deep: settings.deep_mode,
-        ..AskedQuestion::new(question.to_string(), answered.answer.clone(), from_session, answered.backend.clone(), answered.cost_usd, after)
-    };
-    record_question_usage(&ws, &answered);
     // The replacement notice is for this caller; the saved question keeps the AI that answered.
     // An answer that couldn't be kept is still the answer.
-    let not_kept = questions::add(&ws, asked).err().map(|e| e.message);
-    Ok(ToolOutput::Value(json!({"project": ws.root, "question": question, "answered": answered, "not_kept": not_kept})))
+    Ok(ToolOutput::Value(keep_answer(&ws, question, &answered, after, settings.deep_mode)))
 }
 
-/// Add a question's reported cost to the project's usage, as a build turn's cost is added.
-fn record_question_usage(ws: &Workspace, answered: &super::question::Answered) {
-    let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return };
-    if let Err(e) = ProjectUsage::update(&ws.root, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
-        log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), e.message);
+/// Keep the answer and its cost, and say what couldn't be kept. The answer is returned even when
+/// its cost or its saved copy isn't, because the AI already answered it.
+fn keep_answer(ws: &Workspace, question: &str, answered: &super::question::Answered, after: usize, deep: bool) -> Value {
+    let asked = AskedQuestion {
+        deep,
+        ..AskedQuestion::new(
+            question.to_string(),
+            answered.answer.clone(),
+            answered.from == super::question::AnsweredFrom::BuildersSession,
+            answered.backend.clone(),
+            answered.cost_usd,
+            after,
+        )
+    };
+    // The answer goes first: a busy usage record must not keep it out of the project.
+    let not_kept = questions::add(ws, asked).err().map(|e| e.message);
+    let usage_not_kept = record_question_usage(ws, answered).err().map(|e| e.message);
+    json!({"project": ws.root, "question": question, "answered": answered, "not_kept": not_kept, "usage_not_kept": usage_not_kept})
+}
+
+/// How many times a question's cost is saved while another writer holds the usage lock. Each try
+/// waits the lock's two seconds, so a run saving beside the question never makes it drop the cost.
+const QUESTION_USAGE_TRIES: u32 = 3;
+
+/// Add a question's reported cost to the project's usage, as a build turn's cost is added. A busy
+/// lock is waited out; a failure that remains is returned so the caller can say the total is short.
+fn record_question_usage(ws: &Workspace, answered: &super::question::Answered) -> Result<(), ToolError> {
+    let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return Ok(()) };
+    let mut attempt = 1;
+    loop {
+        match ProjectUsage::update(&ws.root, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.code == ErrorCode::TimedOut && attempt < QUESTION_USAGE_TRIES => attempt += 1,
+            Err(e) => {
+                log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), e.message);
+                return Err(e);
+            }
+        }
     }
 }
 
@@ -593,30 +619,67 @@ mod tests {
     use super::*;
     use craft_anything_engine::{CallOptions, Caller, Consent, Engine};
 
+    fn answered(cost_usd: Option<f64>, cost_is_estimate: bool) -> crate::rebuild::question::Answered {
+        crate::rebuild::question::Answered {
+            answer: "It is a notes app.".into(),
+            from: crate::rebuild::question::AnsweredFrom::BuildersSession,
+            backend: "Claude".into(),
+            cost_usd,
+            cost_is_estimate,
+            builder_notice: None,
+            builder_replacement: None,
+        }
+    }
+
     #[test]
     fn a_questions_cost_is_counted_in_the_projects_usage() {
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
-        let answered = |cost, estimate| super::super::question::Answered {
-            answer: "It is a notes app.".into(),
-            from: super::super::question::AnsweredFrom::BuildersSession,
-            backend: "Claude".into(),
-            cost_usd: cost,
-            cost_is_estimate: estimate,
-            builder_notice: None,
-            builder_replacement: None,
-        };
         let response = serde_json::to_value(answered(None, false)).unwrap();
         assert!(response.get("builder_notice").is_none() && response.get("builder_replacement").is_none());
-        record_question_usage(&ws, &answered(Some(0.02), true));
+        record_question_usage(&ws, &answered(Some(0.02), true)).unwrap();
         let u = ws.usage().known().unwrap();
         assert!((u.cost_usd - 0.02).abs() < 1e-9 && u.api_billed_usd == 0.0 && u.priced, "an agent's estimate: {u:?}");
-        record_question_usage(&ws, &answered(Some(0.03), false));
+        record_question_usage(&ws, &answered(Some(0.03), false)).unwrap();
         let u = ws.usage().known().unwrap();
         assert!((u.cost_usd - 0.05).abs() < 1e-9 && (u.api_billed_usd - 0.03).abs() < 1e-9, "a key's charge: {u:?}");
-        record_question_usage(&ws, &answered(None, true));
-        record_question_usage(&ws, &answered(Some(0.0), true));
+        record_question_usage(&ws, &answered(None, true)).unwrap();
+        record_question_usage(&ws, &answered(Some(0.0), true)).unwrap();
         assert!((ws.usage().known().unwrap().cost_usd - 0.05).abs() < 1e-9, "no cost is no change");
+    }
+
+    /// A run saving usage beside a question must not make the question drop its cost: the first
+    /// try times out after the lock's two seconds, so the save tries again once it is free.
+    #[test]
+    fn a_question_cost_waits_out_a_busy_usage_lock() {
+        use std::time::Duration;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(craft_anything_engine::workspace::USAGE_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let releasing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2_100));
+            drop(held);
+        });
+        record_question_usage(&ws, &answered(Some(0.02), false)).expect("the cost is saved once the lock is free");
+        releasing.join().unwrap();
+        let u = ws.usage().known().unwrap();
+        assert!((u.cost_usd - 0.02).abs() < 1e-9, "{u:?}");
+    }
+
+    /// The answer stays kept when its cost can't be saved, and the result says the total is short
+    /// instead of reporting a plain success.
+    #[test]
+    fn an_answer_is_kept_and_a_cost_that_cant_be_saved_is_said() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let broken = b"{ not a usage record";
+        std::fs::write(ws.root.join(craft_anything_engine::workspace::USAGE_FILE), broken).unwrap();
+        let v = keep_answer(&ws, "why?", &answered(Some(0.02), false), 0, false);
+        assert_eq!(v["not_kept"], Value::Null, "the answer is kept: {v}");
+        assert!(v["usage_not_kept"].as_str().is_some_and(|why| why.contains("usage.json")), "{v}");
+        assert_eq!(std::fs::read(ws.root.join(craft_anything_engine::workspace::USAGE_FILE)).unwrap(), broken, "the unreadable record is left alone");
+        assert_eq!(questions::load(&ws).len(), 1, "the answer is in the project");
     }
 
     #[test]

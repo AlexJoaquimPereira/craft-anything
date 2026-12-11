@@ -203,9 +203,19 @@ the separate project-lifecycle change.
 
 Every save of `usage.json` takes the OS lock on `inbox/usage.lock` (waiting up to two seconds,
 as `craft.json`'s save does) across its read, change and replacement, so a writer in another
-process can't lose the change. A reset that sets an unreadable record aside starts the new
-record's attempt id at the old record's ids or the current time, so a live tally from before the
-reset can't match a new attempt.
+process that takes the same lock can't lose the change. The guarantee holds only when every
+writer participates: an older Craft Anything, or another program that replaces the file without
+this lock, can still lose a concurrent change, so stop older instances before relying on it. A
+question's reported cost is saved the same way, with up to three tries at the lock; when it still
+can't be saved, the answer is returned with `usage_not_kept` saying why, so a short total is
+known rather than silently wrong.
+
+A reset that sets an unreadable record aside starts the new record's attempt id at the highest
+of the ids the old record and its set-aside predecessor showed and the current time, so a live
+tally from before the reset normally can't match a new attempt. The time is a fallback, not a
+uniqueness guarantee: an unreadable old record gives no ids back, and a clock that moves
+backwards can reuse an earlier id, in which case the UI can keep an earlier live tally when the
+project is reopened.
 
 ### The spending ledger
 
