@@ -525,7 +525,8 @@ Every round spends the person's money or quota. One that can't do anything shoul
       own; otherwise tokens only, saying why — PR #2236
 - [x] The Try again line is kept in memory only: after a restart the error card has no line, and
       the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 4 keeps
-      `last_run` with the attempt id it belongs to; build turns add to it, a question does not, a
+      `last_run` with the attempt id it belongs to; the build run's agent turns (the builder's and
+      any extractor's) add to it, a question does not, a
       new attempt clears it and gets a new id, the app reads it after a restart, and `project_show`
       exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever

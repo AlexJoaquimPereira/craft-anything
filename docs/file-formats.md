@@ -201,6 +201,12 @@ lock identity is guaranteed during normal feed operations only;
 coordinating concurrent project deletion, recreation and copying with these identities remains
 the separate project-lifecycle change.
 
+Every save of `usage.json` takes the OS lock on `inbox/usage.lock` (waiting up to two seconds,
+as `craft.json`'s save does) across its read, change and replacement, so a writer in another
+process can't lose the change. A reset that sets an unreadable record aside starts the new
+record's attempt id at the old record's ids or the current time, so a live tally from before the
+reset can't match a new attempt.
+
 ### The spending ledger
 
 `inbox/spending-holds.json` holds what requests under way have reserved against the project's

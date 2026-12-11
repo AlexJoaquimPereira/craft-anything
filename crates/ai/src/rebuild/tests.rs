@@ -3586,6 +3586,14 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
     }
 }
 
+/// A worker whose emitted events a test can read.
+pub(crate) fn check_worker_with_events(ws: &Workspace, deep: bool) -> (Worker, std::sync::mpsc::Receiver<RunEvent>) {
+    let mut worker = check_worker(ws, deep);
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    (worker, rx)
+}
+
 /// The worker's first turn after a failed clear replaces the previous run's tally instead of
 /// appending to it; project totals still accumulate.
 #[test]
@@ -3603,7 +3611,7 @@ fn a_workers_first_turn_replaces_the_previous_runs_tally() {
     .unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
     worker.record_usage(Some(&AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3631,7 +3639,7 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
     worker.record_usage(None);
 
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
@@ -3651,7 +3659,7 @@ fn a_bill_without_a_pending_turn_adds_no_run_turn() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
     worker.spend.unsaved_billed_usd = 0.25;
     worker.record_usage(None);
 
@@ -3660,6 +3668,124 @@ fn a_bill_without_a_pending_turn_adds_no_run_turn() {
     assert!((u.api_billed_usd - 0.25).abs() < 1e-9, "the bill is still counted in the project: {u:?}");
     assert!(u.tokens_incomplete, "its tokens were lost, so the project says so");
     assert_eq!(worker.spend.unsaved_billed_usd, 0.0, "the flushed bill isn't kept for another save");
+}
+
+/// Every failed turn is recovered once: two failed saves make two run turns, not one.
+#[test]
+fn every_failed_turn_is_recovered_once() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn(0.25)));
+    worker.record_usage(Some(&turn(0.50)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert_eq!(clock.pending_turns.len(), 2, "both failed turns are kept");
+    assert!((worker.spend.unsaved_billed_usd - 0.75).abs() < 1e-9);
+
+    std::fs::write(ws.root.join("usage.json"), saved).unwrap();
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("the failed turns are the run's tally");
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (2, 0, true), "{run:?}");
+    assert!((run.cost_usd - 0.75).abs() < 1e-9, "both bills are counted: {run:?}");
+    assert!((u.api_billed_usd - 0.75).abs() < 1e-9, "both bills are in the project: {u:?}");
+    assert!(u.tokens_incomplete, "both failed turns lost their tokens");
+}
+
+/// A failed turn keeps its reported price and estimate status apart from the billed amount the
+/// spending limit uses, and no price stays distinct from a reported zero.
+#[test]
+fn failed_turns_keep_prices_estimates_and_unknowns_separate() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).ok();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd, cost_is_estimate| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd,
+        cost_is_estimate,
+    };
+    worker.record_usage(Some(&turn(Some(0.25), false)));
+    worker.record_usage(Some(&turn(Some(0.10), true)));
+    worker.record_usage(Some(&turn(None, false)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert_eq!(clock.pending_turns.len(), 3);
+    assert!((worker.spend.unsaved_billed_usd - 0.25).abs() < 1e-9, "only the key-billed price counts against the limit");
+
+    match saved {
+        Some(saved) => std::fs::write(ws.root.join("usage.json"), saved).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(ws.root.join("usage.json"));
+        }
+    }
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("all failed turns are recovered");
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (3, 0, true), "{run:?}");
+    assert!((run.cost_usd - 0.35).abs() < 1e-9, "the estimate is kept in the total cost: {run:?}");
+    assert!((run.api_billed_usd - 0.25).abs() < 1e-9, "only the key price is billed: {run:?}");
+    assert!(run.priced && run.unpriced, "one price is reported and one turn reported none: {run:?}");
+    assert!((u.cost_usd - 0.35).abs() < 1e-9, "the project keeps the estimate too: {u:?}");
+    assert!((u.api_billed_usd - 0.25).abs() < 1e-9, "the project keeps the billed part separate: {u:?}");
+    assert!(u.priced && u.tokens_incomplete, "the project has a price and incomplete counts: {u:?}");
+}
+
+/// A failed turn that reported $0.00 was priced; it must not turn into an unknown price.
+#[test]
+fn a_failed_zero_dollar_turn_is_priced_not_unknown() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).ok();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(0.0),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn));
+    assert_eq!(worker.usage.as_ref().unwrap().pending_turns.len(), 1);
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0, "a zero price adds no bill");
+
+    match saved {
+        Some(saved) => std::fs::write(ws.root.join("usage.json"), saved).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(ws.root.join("usage.json"));
+        }
+    }
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("the failed turn is recovered");
+    assert_eq!((run.turns, run.cost_usd, run.priced, run.unpriced), (1, 0.0, true, false), "{run:?}");
+    assert!(u.priced, "the project keeps the reported zero as a price: {u:?}");
 }
 
 /// A failed first turn is recovered by the next successful update even when that update is
@@ -3682,7 +3808,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3693,7 +3819,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     };
     worker.record_usage(Some(&turn(0.25)));
     let clock = worker.usage.as_ref().unwrap();
-    assert!(clock.pending && !clock.started, "the failed first turn stays pending without starting");
+    assert!(clock.pending() && !clock.started, "the failed first turn stays pending without starting");
     assert!((worker.spend.unsaved_billed_usd - 0.25).abs() < 1e-9);
 
     // The next successful update is the run's end, not another builder turn.
@@ -3702,7 +3828,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     let u = ProjectUsage::read(&ws.root).known().unwrap();
     let run = u.last_run.as_ref().unwrap();
     let clock = worker.usage.as_ref().unwrap();
-    assert!(!clock.pending && clock.started);
+    assert!(!clock.pending() && clock.started);
     assert_eq!(worker.spend.unsaved_billed_usd, 0.0);
     assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (1, 0, true), "the failed turn is the run's tally, marked incomplete: {run:?}");
     assert!((run.cost_usd - 0.25).abs() < 1e-9, "the run keeps the recovered bill: {run:?}");
@@ -3716,6 +3842,40 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (2, 9, true), "{run:?}");
     assert!((run.cost_usd - 0.35).abs() < 1e-9, "the recovered bill and the later turn are counted once: {run:?}");
     assert!((u.api_billed_usd - 1.35).abs() < 1e-9, "no double count in the project: {u:?}");
+}
+
+/// A turn's save result is its own event; periodic and final saves are separate, so a flush can't
+/// be mistaken for that turn's result.
+#[test]
+fn a_turn_reports_its_own_save_result() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let (mut worker, events) = check_worker_with_events(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+
+    worker.record_usage(Some(&turn(0.25)));
+    let saved: Vec<RunEvent> = events.try_iter().collect();
+    assert!(matches!(saved.as_slice(), [RunEvent::TurnUsage { attempt: Some(_) }]), "{saved:?}");
+    assert!(!saved.iter().any(|e| matches!(e, RunEvent::UsageSaved { .. })), "a turn save isn't a periodic notification");
+
+    let usage = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+    worker.record_usage(Some(&turn(0.10)));
+    assert!(matches!(events.try_recv(), Ok(RunEvent::TurnUsage { attempt: None })), "a failed turn says so explicitly");
+
+    std::fs::write(ws.root.join("usage.json"), usage).unwrap();
+    worker.record_usage(None);
+    let flush: Vec<RunEvent> = events.try_iter().collect();
+    assert!(flush.iter().any(|e| matches!(e, RunEvent::UsageSaved { .. })), "a flush reports the save");
+    assert!(!flush.iter().any(|e| matches!(e, RunEvent::TurnUsage { .. })), "a flush isn't a turn's result");
 }
 
 /// A reset that cannot be saved is returned, so a start can refuse rather than show the old line.

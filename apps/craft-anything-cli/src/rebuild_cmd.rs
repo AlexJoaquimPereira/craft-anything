@@ -229,6 +229,7 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 RunEvent::Preview(url) => println!("Preview: {url}"),
                 // Usage ordering is the app's business; the console has nothing to show for it.
                 RunEvent::UsageSaved { .. } => {}
+                RunEvent::TurnUsage { .. } => {}
                 RunEvent::Finished { ok: o, message, paused } => {
                     end_line(&mut line_open);
                     println!(

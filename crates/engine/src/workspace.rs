@@ -739,14 +739,16 @@ pub struct ProjectUsage {
     pub last_attempt: u64,
 }
 
-/// What one build run's builder turns used, for the line beside Try again.
+/// What one build run's agent turns (the builder's and any extractor's) used, for the line beside
+/// Try again.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunUsage {
     /// Which build attempt this tally belongs to (0 for a record from before attempts were
     /// kept). It stays the same across every save within the run and changes for a new one.
     pub attempt: u64,
-    /// Builder turns in the run.
+    /// Agent turns in the build run: the builder's turns and any extractor turns, all of which
+    /// spend the run's money. A question's turn is counted only in the project totals.
     pub turns: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -807,6 +809,9 @@ pub const ACTIVITY_LOG_OLD: &str = "build-activity.old.log";
 
 /// Where [`ProjectUsage`] is kept in the project folder.
 pub const USAGE_FILE: &str = "usage.json";
+/// The lock every read-modify-write of [`USAGE_FILE`] holds, so writers in different processes
+/// can't lose each other's updates.
+pub const USAGE_LOCK: &str = "inbox/usage.lock";
 /// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
 pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
 /// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
@@ -934,7 +939,7 @@ impl ProjectUsage {
             // A reset stopped between setting the record aside and starting the new one: counting
             // has started again all the same, so it isn't a record of everything.
             Err(e) if e.code == ErrorCode::NotFound && std::fs::symlink_metadata(root.join(USAGE_SET_ASIDE)).is_ok() => {
-                UsageRead::Known(ProjectUsage::restarted())
+                UsageRead::Known(ProjectUsage::restarted(Self::restarted_attempt(&root.join(USAGE_FILE), &root.join(USAGE_SET_ASIDE))))
             }
             Err(e) if e.code == ErrorCode::NotFound => UsageRead::None,
             Err(_) => UsageRead::Unreadable,
@@ -953,6 +958,7 @@ impl ProjectUsage {
     /// attempt of the saved latest-run tally, if it has one.
     pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<Option<u64>, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock_usage(root)?;
         let Some(mut u) = ProjectUsage::read(root).known() else {
             return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
                 .with_remediation(format!("Set it aside and start counting again with {}.", crate::tools::project_tools::USAGE_RESET_TOOL)));
@@ -983,6 +989,7 @@ impl ProjectUsage {
     /// fail without needing a drive that can't link.
     fn reset_linking(root: &Path, link: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<PathBuf, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock_usage(root)?;
         if !ProjectUsage::read(root).is_unreadable() {
             return Err(ToolError::invalid(format!("{USAGE_FILE} can be read, so it isn't set aside.")));
         }
@@ -1011,14 +1018,31 @@ impl ProjectUsage {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(already()),
             Err(e) => return Err(ToolError::io(usage.display(), e)),
         }
-        let json = serde_json::to_vec_pretty(&ProjectUsage::restarted()).map_err(|e| ToolError::internal(e.to_string()))?;
+        let json =
+            serde_json::to_vec_pretty(&ProjectUsage::restarted(Self::restarted_attempt(&usage, &aside))).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&usage, &json)?;
         Ok(aside)
     }
 
     /// A record counted again from now: earlier use isn't in it, so its tokens are a lower bound.
-    fn restarted() -> ProjectUsage {
-        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, ..ProjectUsage::default() }
+    fn restarted(last_attempt: u64) -> ProjectUsage {
+        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, last_attempt, ..ProjectUsage::default() }
+    }
+
+    /// A fresh attempt floor for a restarted record: the ids the old record and its set-aside
+    /// predecessor showed, and the current time in milliseconds. The time makes a reset in another
+    /// process move the ids forward even when the old record can't be parsed, so a stale live tally
+    /// can't match a new attempt.
+    fn restarted_attempt(usage: &Path, aside: &Path) -> u64 {
+        let id = |path: &Path| {
+            read_file_capped(path, MAX_USAGE_BYTES).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).map_or(0, |doc| {
+                doc.get("last_attempt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .max(doc.get("last_run").and_then(|run| run.get("attempt")).and_then(Value::as_u64).unwrap_or(0))
+            })
+        };
+        id(usage).max(id(aside)).max(now_ms()).max(1)
     }
 
     /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
@@ -1035,10 +1059,11 @@ impl ProjectUsage {
         }
     }
 
-    /// One build turn: add it to the project totals and to the latest run, which is what Try again
-    /// shows. `first_turn` replaces any earlier run's tally in this same update, so a failed reset
-    /// cannot make this run's turns append to the previous one. A question's cost goes through
-    /// [`ProjectUsage::add_turn`] instead, so it never changes the build run's line.
+    /// One agent turn of the build run (the builder's or the extractor's): add it to the project
+    /// totals and to the latest run, which is what Try again shows. `first_turn` replaces any
+    /// earlier run's tally in this same update, so a failed reset cannot make this run's turns
+    /// append to the previous one. A question's cost goes through [`ProjectUsage::add_turn`]
+    /// instead, so it never changes the build run's line.
     pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, first_turn: bool) {
         self.tokens_incomplete |= tokens_unknown;
         self.add_turn(input, output, cost_usd, estimate);
@@ -1096,6 +1121,27 @@ fn lock_manifest(root: &Path) -> Result<std::fs::File, ToolError> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project.")
                     .with_remediation("Try again in a moment. Your change wasn't saved."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Take [`USAGE_LOCK`], waiting a moment for another writer. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it across reading, changing and replacing
+/// [`USAGE_FILE`], so a writer in another process can't lose the change.
+fn lock_usage(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(USAGE_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's usage.")
+                    .with_remediation("Try again in a moment. The run keeps those figures for its next save."));
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
         }
@@ -2679,6 +2725,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "kept as it was");
         let fresh = ProjectUsage::read(root).known().unwrap();
         assert!(fresh.restarted && fresh.tokens_incomplete && !fresh.priced && fresh.work_ms == 0, "{fresh:?}");
+        assert!(fresh.last_attempt > 0, "a restarted record starts with a fresh attempt floor: {fresh:?}");
         ProjectUsage::update(root, |u| {
             u.work_ms += 1_000;
             u.add_turn(100, 10, Some(0.4), false);
@@ -2686,6 +2733,9 @@ mod tests {
         .unwrap();
         let u = ProjectUsage::read(root).known().unwrap();
         assert_eq!((u.work_ms, u.tokens(), u.cost_usd, u.restarted), (1_000, 110, 0.4, true), "counted again, still marked");
+        let floor = fresh.last_attempt;
+        let attempt = ProjectUsage::update(root, |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(attempt, floor.saturating_add(1), "a new run follows the reset's floor, not an old id");
 
         // A readable record is never set aside, and an earlier set-aside one is never replaced.
         let before = std::fs::read(root.join(USAGE_FILE)).unwrap();
@@ -2709,6 +2759,7 @@ mod tests {
         std::fs::write(dir.path().join(USAGE_SET_ASIDE), b"{ not json").unwrap();
         let u = ProjectUsage::read(dir.path()).known().unwrap();
         assert!(u.restarted && u.tokens_incomplete, "{u:?}");
+        assert!(u.last_attempt > 0, "an interrupted reset still has a fresh attempt floor: {u:?}");
         ProjectUsage::update(dir.path(), |u| u.work_ms = 5).unwrap();
         let u = ProjectUsage::read(dir.path()).known().unwrap();
         assert!(u.restarted && u.tokens_incomplete && u.work_ms == 5, "{u:?}");
@@ -2812,6 +2863,30 @@ mod tests {
         let u = ProjectUsage::read(root).known().unwrap();
         assert!((u.cost_usd - 2.0).abs() < 1e-6, "{u:?}");
         assert!(u.priced);
+    }
+
+    /// A usage save waits for the project's usage lock, so a writer in another process can't land
+    /// between its read and its replacement.
+    #[test]
+    fn a_usage_save_waits_for_the_projects_usage_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = lock_usage(root).unwrap();
+        assert!(root.join(USAGE_LOCK).is_file(), "the lock lives in the project's inbox");
+        let (done, finished) = mpsc::channel();
+        let saving_root = root.to_path_buf();
+        let saving = std::thread::spawn(move || {
+            let outcome = ProjectUsage::update(&saving_root, |u| u.work_ms = 5);
+            let _ = done.send(outcome);
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        drop(held);
+        let outcome = finished.recv_timeout(Duration::from_secs(10)).expect("the save starts after the lock is free");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        saving.join().unwrap();
+        assert_eq!(ProjectUsage::read(root).known().unwrap().work_ms, 5);
     }
 
     /// A run's save holds the project lock from its reread to its write: a person's save can't

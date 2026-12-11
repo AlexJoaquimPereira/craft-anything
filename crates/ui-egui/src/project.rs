@@ -285,13 +285,18 @@ impl CraftApp {
         let began = matches!(started, Ok(Started::Running | Started::Queued { .. }));
         match started {
             Ok(Started::Running) => {
+                self.start_refused.remove(&ws.root);
                 self.conversation_jobs.queued.remove(&ws.root);
             }
             Ok(Started::Queued { .. }) => {
+                self.start_refused.remove(&ws.root);
                 self.remember_queued_user(&ws.root);
                 self.toast(tr("Another build is working, so this one waits its turn."), false);
             }
-            Err(e) => self.state.feed.push(FeedItem::Error { message: e.message, remediation: e.remediation, log: None }),
+            Err(e) => {
+                self.start_refused.insert(ws.root.clone());
+                self.state.feed.push(FeedItem::Error { message: e.message, remediation: e.remediation, log: None });
+            }
         }
         self.workspace = Some(ws);
         if self.conversation_jobs.reading.is_some()
@@ -323,6 +328,9 @@ impl CraftApp {
         // is counted in session usage and in the complete run tally first.
         self.poll_run();
         if !same {
+            // Its conversation is read from disk, so a local start refusal shown before (which
+            // isn't saved in the feed) is no longer the card on screen.
+            self.start_refused.remove(&ws.root);
             // What was typed here stays with this project; the next one's comes back.
             let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
             if let Some(old) = &self.workspace
@@ -656,6 +664,12 @@ impl CraftApp {
                 self.asking.insert(root.clone());
                 self.attention = true;
             }
+            // A usage save beside the run doesn't belong to a feed item; a real run event means
+            // the project has a run of its own, so a previous local start refusal is no longer
+            // what the last card is about.
+            if !matches!(e, RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. }) {
+                self.start_refused.remove(root);
+            }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {
                 RunEvent::Finished { .. } => {
@@ -665,7 +679,7 @@ impl CraftApp {
                 }
                 RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
                     clock.saved_again(root, true);
-                    // Only the UsageSaved that came with this turn can say which saved attempt it
+                    // Only the TurnUsage that came with this turn can say which saved attempt it
                     // belongs to. Take it so a later turn whose save was lost can't reuse it;
                     // falling back to the saved record would tie an older attempt's turn to a
                     // newer one, so the saved tally wins on reopen when no event named it.
@@ -681,7 +695,7 @@ impl CraftApp {
                         attempt,
                     );
                 }
-                RunEvent::UsageSaved { attempt } => {
+                RunEvent::TurnUsage { attempt } => {
                     match attempt {
                         Some(attempt) => {
                             self.usage_attempt.insert(root.clone(), *attempt);
@@ -692,6 +706,8 @@ impl CraftApp {
                         }
                     }
                 }
+                // A periodic or final save is not a turn's result: it can't identify a TurnDone.
+                RunEvent::UsageSaved { .. } => {}
                 // A run's first event is its first step: the clock starts there.
                 _ if !clock.working() => clock.saved_again(root, true),
                 _ => {}
@@ -2066,6 +2082,9 @@ fn needs_whole_feed(ui: &Ui) -> bool {
 /// The Try again line: the live tally when this app saw the run, else the one saved with the
 /// project's usage so it survives a restart.
 fn last_run_words(app: &CraftApp, root: &Path) -> Option<String> {
+    if app.start_refused.contains(root) {
+        return None;
+    }
     app.last_run
         .get(root)
         .and_then(crate::usage::RunTally::words)
@@ -3581,6 +3600,38 @@ mod tests {
         assert!(last_run_words(&app, &ws.root).is_none(), "a new attempt forgets the saved line before it starts");
     }
 
+    /// A local start refusal has no run of its own: it must not show the previous failure's usage,
+    /// even after reopening the same project and reading the saved record again.
+    #[test]
+    fn a_refused_start_keeps_the_previous_usage_off_its_card() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut run = RunUsage::default();
+        run.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(run.clone())).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        app.runs = rebuild::RunSet::new(1).with_starter(Box::new(|_, _, _| Err(craft_anything_engine::evidence::ToolError::invalid("No coding agent."))));
+        app.start_run_with(ws.clone(), RunOptions::default());
+        assert!(app.start_refused.contains(&ws.root), "the local refusal is remembered");
+
+        // Reopening the selected project reads the saved usage again (the refusal's reset may not
+        // have reached disk); the refusal card still must not show the previous failure's line.
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(run.clone())).unwrap();
+        app.open_workspace(ws.clone());
+        assert!(last_run_words(&app, &ws.root).is_none(), "reopening the same project keeps the refusal's card clean");
+
+        // Closing and reopening reads the saved conversation, where the local refusal isn't kept:
+        // the previous saved failure's tally belongs on its own card again.
+        app.workspace = None;
+        app.open_workspace(ws.clone());
+        assert!(last_run_words(&app, &ws.root).is_some(), "the saved failure keeps its own tally");
+        app.runs.stop_all();
+    }
+
     /// Reopening reads usage saved since the first show and drops a stale live tally; a run this
     /// app owns would keep it.
     #[test]
@@ -3656,7 +3707,7 @@ mod tests {
 
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.workspace = Some(ws.clone());
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { attempt: Some(old_attempt) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(old_attempt) }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3680,10 +3731,10 @@ mod tests {
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
     }
 
-    /// A turn whose UsageSaved never arrived must not borrow the saved record's attempt: the live
+    /// A periodic UsageSaved is not a turn's result and must not identify a TurnDone: the live
     /// tally keeps no attempt, so reopening keeps the saved tally instead of an unclaimed live one.
     #[test]
-    fn a_turn_without_its_usage_save_keeps_no_saved_attempt() {
+    fn a_periodic_usage_save_does_not_identify_a_turn() {
         use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
 
         let d = tempfile::tempdir().unwrap();
@@ -3694,6 +3745,7 @@ mod tests {
 
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.workspace = Some(ws.clone());
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { attempt: Some(3) }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3707,14 +3759,14 @@ mod tests {
         ));
         app.poll_run();
         let live = app.last_run.get(&ws.root).expect("the turn makes a live tally");
-        assert_eq!(live.attempt(), None, "no UsageSaved named the saved attempt for this turn");
+        assert_eq!(live.attempt(), None, "a periodic save didn't identify the turn");
 
         app.workspace = None;
         app.open_workspace(ws.clone());
         assert!(!app.last_run.contains_key(&ws.root), "the saved tally wins when the live one has no attempt");
     }
 
-    /// A UsageSaved from an earlier turn doesn't identify a later turn whose own save was lost:
+    /// A TurnUsage from an earlier turn doesn't identify a later turn whose own save was lost:
     /// that turn keeps no attempt, so the saved tally wins on reopen.
     #[test]
     fn a_turn_without_its_own_usage_save_does_not_reuse_an_earlier_one() {
@@ -3730,7 +3782,7 @@ mod tests {
         app.workspace = Some(ws.clone());
         // The first turn's own save identifies it. Only the later turn's save is lost, so no event
         // identifies it; taking the first turn's attempt would wrongly keep the live tally.
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { attempt: Some(3) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(3) }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3759,7 +3811,7 @@ mod tests {
         ));
         app.poll_run();
         let live = app.last_run.get(&ws.root).expect("the later turn stays in the live tally");
-        assert_eq!(live.attempt(), None, "an earlier turn's attempt doesn't identify this one");
+        assert_eq!(live.attempt(), None, "an earlier turn's result doesn't identify this one");
 
         app.workspace = None;
         app.open_workspace(ws.clone());
@@ -3859,7 +3911,7 @@ mod tests {
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&live));
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { attempt: Some(saved_attempt) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt) }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3935,7 +3987,7 @@ mod tests {
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(b.root.clone(), crate::usage::RunTally::from_saved(&live));
-        app.conversation_jobs.bookkeeping.push((b.root.clone(), RunEvent::UsageSaved { attempt: Some(saved_attempt) }));
+        app.conversation_jobs.bookkeeping.push((b.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt) }));
         fake.finish(&a.root);
         app.workspace = Some(a.clone());
 

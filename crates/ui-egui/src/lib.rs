@@ -649,10 +649,13 @@ pub struct CraftApp {
     /// The newest projects read started. Reads can finish out of order, so one that began
     /// earlier must not put its older list (or active workspace) back over a newer one.
     projects_read: u64,
-    /// Writes to the open project's files that this app started but hasn't seen finish, by job.
-    /// A projects read started while one is in flight could see the file from before it, so no
-    /// read starts until the last write finishes (see `refresh_projects` and `handle_done`).
+    /// Project-list writes this app started but hasn't seen finish, by job. A projects read
+    /// started while one is in flight could see a project's entry from before it, so no read
+    /// starts until the last write finishes (see `refresh_projects` and `handle_done`).
     workspace_writes: std::collections::HashSet<u64>,
+    /// Projects whose last local start was refused, so the previous failure's Try again line
+    /// isn't shown on the refusal card. A start that begins clears it.
+    start_refused: std::collections::HashSet<PathBuf>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -841,6 +844,7 @@ impl CraftApp {
             conversation_jobs: Default::default(),
             projects_read: 0,
             workspace_writes: Default::default(),
+            start_refused: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1263,7 +1267,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
-        let writes = self.writes_open_workspace(tool, &params);
+        let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
                 let mut s = engine.session();
@@ -1314,7 +1318,7 @@ impl CraftApp {
     pub(crate) fn act_with(&mut self, tool: &'static str, params: Value, title: String, detach_workspace: bool) -> u64 {
         let engine = self.engine.clone();
         let scope = params.clone();
-        let writes = self.writes_open_workspace(tool, &params);
+        let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, false, move |j| {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
@@ -1332,19 +1336,12 @@ impl CraftApp {
         job
     }
 
-    /// Whether a tool call writes the open project's saved files: its effects say it writes, and
-    /// its `project` names the project shown. A projects read started while it runs must not race
-    /// it, so `refresh_projects` waits until it finishes.
-    fn writes_open_workspace(&self, tool: &str, params: &Value) -> bool {
-        let Some(ws) = &self.workspace else { return false };
+    /// Whether a tool call changes a project's saved entry or membership, which the project list
+    /// must read again. A write inside a project that leaves its `craft.json` alone (a pin copy,
+    /// an answer in the inbox, a usage reset) doesn't hold the list back.
+    fn changes_project_list(&self, tool: &str, params: &Value) -> bool {
         let Some(spec) = self.engine.registry().get(tool) else { return false };
-        if !spec.effects.intersects(Effects::WRITES_FILESYSTEM) {
-            return false;
-        }
-        params
-            .get("project")
-            .and_then(Value::as_str)
-            .is_some_and(|project| craft_anything_engine::workspace::normalized(Path::new(project)) == craft_anything_engine::workspace::normalized(&ws.root))
+        spec.effects.intersects(Effects::MUTATES_PROJECT) && params.get("project").and_then(Value::as_str).is_some()
     }
 
     /// Open a browser window on a website for the person to sign in to it themselves, so studies
@@ -2188,12 +2185,8 @@ impl CraftApp {
                 // the same workspace, so it can't put its list or active entry back.
                 if read == self.projects_read {
                     projects.retain(|w| self.settings.lists_project(&w.root));
-                    if let Some(ws) = &self.workspace
-                        && self.settings.lists_project(&ws.root)
-                        && !projects.iter().any(|w| w.root == ws.root)
-                    {
-                        projects.insert(0, ws.clone());
-                    }
+                    // The disk listing is authoritative: a project deleted or moved outside the
+                    // app isn't put back from the open workspace's cached copy.
                     // Only take the refreshed active project when it still matches the workspace
                     // the read began with. A person-field change such as a budget through
                     // `try_set_person` may not move `manifest.updated_ms`, so compare the

@@ -86,8 +86,11 @@ pub enum RunEvent {
     Step { step: Step, text: String },
     /// Something from the coding agent (text, tool calls, errors).
     Agent(AgentEvent),
-    /// The run saved usage.json; `attempt` is the build attempt the saved latest-run tally
-    /// belongs to (none before its first builder turn).
+    /// The result of the usage save for the turn that follows: the attempt its tally belongs to,
+    /// or none when that turn's save failed. Sent immediately before the turn's `TurnDone`.
+    TurnUsage { attempt: Option<u64> },
+    /// The run saved usage.json while no turn was ending (periodically or at the end); `attempt`
+    /// is the saved latest-run tally's attempt. These saves never identify a turn.
     UsageSaved { attempt: Option<u64> },
     /// A note the person added while it worked, now read by the agent (as the feed shows it),
     /// with the pictures attached to it (their copies in the project).
@@ -442,7 +445,7 @@ impl RebuildRun {
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending: false }),
+            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -708,9 +711,25 @@ struct UsageClock {
     /// This run has recorded a builder turn, so later turns add to its tally. Until then, the
     /// first turn replaces any tally a failed reset left behind.
     started: bool,
-    /// A builder turn's save failed and its part of the run's tally is still pending. Independent
-    /// of `started`: the failed turn may be the run's first turn or a later one.
-    pending: bool,
+    /// Builder turns whose save failed. Their tokens were lost with that save; their reported
+    /// prices and whether each was an estimate are kept for the next save that works. One entry
+    /// per failed turn, so recovery adds exactly the turns that were lost.
+    pending_turns: Vec<FailedTurn>,
+}
+
+/// What a failed builder turn reported about its price, kept until a save works.
+struct FailedTurn {
+    /// The reported cost, or `None` when the turn reported no price. `Some(0.0)` is a reported
+    /// zero, not an unknown price.
+    cost_usd: Option<f64>,
+    /// The cost was the coding agent's estimate at API prices, not a key's charge.
+    estimate: bool,
+}
+
+impl UsageClock {
+    fn pending(&self) -> bool {
+        !self.pending_turns.is_empty()
+    }
 }
 
 /// How often a long agent turn saves the time worked so far, so a crash loses little of it.
@@ -807,12 +826,16 @@ impl Worker {
     /// writing.
     ///
     /// Each save adds its own turn to the file, so what a key was billed for a turn whose save
-    /// failed is kept in [`spending::SpendWatch::unsaved_billed_usd`]: the spending limit counts it,
-    /// and the next save that works adds it (its tokens are lost, so the counts are marked incomplete).
+    /// failed is kept in [`spending::SpendWatch::unsaved_billed_usd`] for the spending limit, and
+    /// the turn's report (its price and whether it was an estimate) is kept in
+    /// [`UsageClock::pending_turns`]. A later save that works adds every failed turn once; their
+    /// tokens were lost, so the counts are marked incomplete. A reported `$0.00` stays distinct
+    /// from a turn that reported no price.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
         let Some(clock) = self.usage.as_mut() else { return };
-        let pending = clock.pending;
-        let first_turn = matches!(turn, Some(AgentEvent::TurnDone { .. })) && !clock.started && !pending;
+        let pending = clock.pending();
+        let is_turn = matches!(turn, Some(AgentEvent::TurnDone { .. }));
+        let first_turn = is_turn && !clock.started && !pending;
         let clear_unstarted = turn.is_none() && !clock.started && !pending;
         let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         clock.since = Instant::now();
@@ -822,14 +845,17 @@ impl Worker {
             ProjectUsage::update(&root, |u| {
                 u.work_ms = u.work_ms.saturating_add(ms);
                 if pending {
-                    // A failed turn's bill is recovered before a current turn, so the run tally keeps
-                    // it and a current TurnDone appends instead of replacing it. Its tokens were lost
-                    // with the failed save, so the tally says the counts are incomplete. If no turn of
-                    // this run was saved yet, this failed turn is its first: drop an older run's line.
+                    // Recover every failed turn before a current turn, so a current TurnDone
+                    // appends instead of replacing them. Their tokens were lost with the failed
+                    // saves, so the tally says the counts are incomplete. If no turn of this run
+                    // was saved yet, this is its first recovery: drop an older run's line.
                     if !clock.started {
                         u.last_run = None;
                     }
-                    u.run_tally().add_turn(0, 0, true, (unsaved > 0.0).then_some(unsaved), false);
+                    for failed in &clock.pending_turns {
+                        u.run_tally().add_turn(0, 0, true, failed.cost_usd, failed.estimate);
+                        u.add_turn(0, 0, failed.cost_usd, failed.estimate);
+                    }
                     u.tokens_incomplete = true;
                 }
                 if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
@@ -839,10 +865,9 @@ impl Worker {
                     // when it ends without a builder turn.
                     u.last_run = None;
                 }
-                if unsaved > 0.0 {
-                    // A bill whose turn's save failed is already in the run tally above. Any other
-                    // unsaved bill (a question or another external cost) belongs only in the
-                    // project's totals: it is not a builder turn of this run.
+                if unsaved > 0.0 && !pending {
+                    // A bill with no failed turn recorded (an older path) still belongs only in
+                    // the project totals: it is not a builder turn of this run.
                     u.add_turn(0, 0, Some(unsaved), false);
                     u.tokens_incomplete = true;
                 }
@@ -857,16 +882,24 @@ impl Worker {
         match saved {
             Ok(attempt) => {
                 self.spend.unsaved_billed_usd = 0.0;
-                clock.pending = false;
-                if first_turn || pending {
+                let recovered = clock.pending();
+                clock.pending_turns.clear();
+                if first_turn || recovered {
                     clock.started = true;
                 }
-                self.emit(RunEvent::UsageSaved { attempt });
+                if is_turn {
+                    self.emit(RunEvent::TurnUsage { attempt });
+                } else {
+                    self.emit(RunEvent::UsageSaved { attempt });
+                }
             }
             Err(e) => {
                 log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);
-                if matches!(turn, Some(AgentEvent::TurnDone { .. })) {
-                    clock.pending = true;
+                if is_turn {
+                    if let Some(AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. }) = turn {
+                        clock.pending_turns.push(FailedTurn { cost_usd: *cost_usd, estimate: *cost_is_estimate });
+                    }
+                    self.emit(RunEvent::TurnUsage { attempt: None });
                 }
                 self.spend.unsaved_billed_usd += turn.map_or(0.0, spending::billed_in);
             }
@@ -2110,6 +2143,7 @@ impl Worker {
                     _ => {}
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
+                let mut shown = None;
                 if done {
                     let counted = self.spend.as_billed(&e);
                     // The cap held for a coding agent's turn becomes what the turn reports.
@@ -2121,11 +2155,16 @@ impl Worker {
                         && matches!(counted, AgentEvent::TurnDone { input_tokens: 0, output_tokens: 0, .. });
                     self.spend.last_turn_unaccounted |= spending::turn_unaccounted(&counted) && !withheld;
                     turn_billed = spending::billed_in(&counted);
+                    shown = Some(counted);
                 }
+                // The UI and feed classify a turn's cost as the saved tally does: a coding agent
+                // on a key reports an estimate, which is what the key was billed; a subscription
+                // turn keeps its estimate.
+                let shown = shown.unwrap_or(e);
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
-                if !(matches!(e, AgentEvent::Error { .. }) && agent.session_lost()) {
-                    self.emit(RunEvent::Agent(e));
+                if !(matches!(&shown, AgentEvent::Error { .. }) && agent.session_lost()) {
+                    self.emit(RunEvent::Agent(shown));
                 }
                 if done {
                     self.relay_read_notes(ws)?;

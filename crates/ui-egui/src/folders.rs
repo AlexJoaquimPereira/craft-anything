@@ -472,10 +472,10 @@ mod tests {
         assert!(app.jobs.list.iter().any(|j| j.title == "Read projects"), "the new read is running");
     }
 
-    /// A write is tracked only for the project shown: a read-only tool, a write to another
-    /// project, or a call naming no project must not hold the projects list back.
+    /// A project-list write is tracked for any project; a read-only tool, a pin copy, or a call
+    /// naming no project must not hold the projects list back.
     #[test]
-    fn only_writes_to_the_open_project_are_tracked() {
+    fn only_project_list_writes_are_tracked() {
         let dir = tempfile::tempdir().unwrap();
         let projects = dir.path().join("projects");
         let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
@@ -483,10 +483,41 @@ mod tests {
         let mut app = make_app(&projects, Vec::new());
         app.workspace = Some(ws.clone());
 
-        assert!(app.writes_open_workspace("project_approvals_set", &serde_json::json!({"project": ws.root})));
-        assert!(!app.writes_open_workspace("project_list", &serde_json::json!({"project": ws.root})), "a read-only tool isn't a write");
-        assert!(!app.writes_open_workspace("project_approvals_set", &serde_json::json!({"project": other.root})), "another project isn't the open one");
-        assert!(!app.writes_open_workspace("project_approvals_set", &serde_json::json!({})), "no project named");
+        assert!(app.changes_project_list("project_approvals_set", &serde_json::json!({"project": ws.root})));
+        assert!(app.changes_project_list("project_questions_set", &serde_json::json!({"project": ws.root})));
+        assert!(
+            !app.changes_project_list("project_pin_create", &serde_json::json!({"project": ws.root, "estimate": true})),
+            "a pin-size estimate doesn't change the project list"
+        );
+        assert!(!app.changes_project_list("project_list", &serde_json::json!({"project": ws.root})), "a read-only tool isn't a write");
+        assert!(
+            app.changes_project_list("project_approvals_set", &serde_json::json!({"project": other.root})),
+            "another project's manifest changes the list too"
+        );
+        assert!(!app.changes_project_list("project_approvals_set", &serde_json::json!({})), "no project named");
+    }
+
+    /// The disk listing stays authoritative when the open project was deleted outside the app:
+    /// `Done::Projects` doesn't put the cached workspace back into the sidebar.
+    #[test]
+    fn done_projects_does_not_re_add_an_externally_deleted_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let other = Workspace::create(&projects, "Other", "Make other", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.projects = vec![ws.clone(), other.clone()];
+        std::fs::remove_dir_all(&ws.root).unwrap();
+
+        let read = app.projects_read;
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![other.clone()], active: Some(Box::new(ws.clone())), read }),
+        });
+        assert!(app.projects.iter().all(|p| p.root != ws.root), "the externally deleted project isn't re-added");
+        assert!(app.projects.iter().any(|p| p.root == other.root), "the disk list still applies");
+        assert!(app.workspace.is_some(), "the open workspace stays as it is");
     }
 
     /// A refreshed active project from Done::Projects becomes the open workspace, so a reopen

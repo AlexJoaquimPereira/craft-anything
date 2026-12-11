@@ -225,7 +225,8 @@ impl RunTally {
         self.attempt
     }
 
-    /// Builder turns in this tally, to tell a record with newer saves from an older live one.
+    /// Agent turns in this tally (the builder's and any extractor's), to tell a record with newer
+    /// saves from an older live one.
     pub fn turns(&self) -> u32 {
         self.run.turns
     }
