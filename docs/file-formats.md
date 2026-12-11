@@ -202,13 +202,17 @@ coordinating concurrent project deletion, recreation and copying with these iden
 the separate project-lifecycle change.
 
 Every save of `usage.json` takes the OS lock on `inbox/usage.lock` (waiting up to two seconds,
-as `craft.json`'s save does) across its read, change and replacement, so a writer in another
-process that takes the same lock can't lose the change. The guarantee holds only when every
-writer participates: an older Craft Anything, or another program that replaces the file without
-this lock, can still lose a concurrent change, so stop older instances before relying on it. A
-question's reported cost is saved the same way, with up to three tries at the lock; when it still
-can't be saved, the answer is returned with `usage_not_kept` saying why, so a short total is
-known rather than silently wrong.
+as `craft.json`'s save does) across its read, change and replacement. The lock serializes
+individual saves, so a writer in another process that takes the same lock can't lose the change
+it makes. It doesn't protect who owns the latest run's tally: when the lock is free, another
+attempt using the same lock can clear or replace `last_run` — a direct start clears it before it
+can be refused, and a new run replaces it with its first turn — and the next save follows what is
+there. Coordinating which process owns a project's run is the separate R2.9 build lock. The
+guarantee also holds only when every writer participates: an older Craft Anything, or another
+program that replaces the file without this lock, can still lose a concurrent change, so stop
+older instances before relying on it. A question's reported cost is saved the same way, with up
+to three tries at the lock; when it still can't be saved, the answer is returned with
+`usage_not_kept` saying why, so a short total is known rather than silently wrong.
 
 A reset that sets an unreadable record aside starts the new record's attempt id at the highest
 of the ids the old record and its set-aside predecessor showed and the current time, so a live
