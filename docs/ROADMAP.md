@@ -1609,6 +1609,11 @@ Owner: open · Status: in progress
       person is shown "HTTP 503" instead of OpenCode's reason (#1859). Read the typed answer from
       stdout, retry on it, and name its message in the error
       — claimed: justinjohn0306, branch bugfix/r2.2-opencode-503-stdout
+- [ ] OpenCode 2.4+ fills a new private server's model list in stages: empty, then only its own
+      free models, then the person's providers. Discovery took the first non-empty list, so
+      Settings → AI and `ai model` never showed the person's own models (#2876). Ask until the
+      list has stayed the same for a second
+      — claimed: justinjohn0306, branch bugfix/r2.2-opencode-staged-models
 - [x] `docs/opencode.md` says "OpenCode V2" but not where to get it: OpenCode's install script
       and npm's `opencode-ai` give the 1.x line, whose `run` has no `--standalone` (npm's
       `@opencode/cli` is 2.x), so the check before a build
@@ -2110,6 +2115,12 @@ Owner: open · Status: in progress
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
       and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
+- [ ] The Rust + macroquad stack doesn't say how to save the `--screenshot` picture, so local
+      models invent capture calls that don't exist and never pass the check (#2888). Give its
+      steps the recipe: `get_screen_data().export_png(path)` after frame 120, its folder made
+      first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
+      that picture
+      — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2897,6 +2908,10 @@ Gaps found while using the app for real projects.
 - [ ] One build lock per project across processes: a CLI `rebuild` start must not clear a desktop
       run's saved `last_run` tally, and two processes must not build one project at once. Needed by
       R2.11 and by R5.3's Try again line (review of #2820)
+- [ ] A portable copy (`portable.txt`) or one run with `CRAFT_ANYTHING_CONFIG_DIR` saves its
+      window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
+      shared with the installed app and every other copy (#2893). Save it in that config dir
+      — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
