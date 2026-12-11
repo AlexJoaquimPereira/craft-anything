@@ -389,7 +389,7 @@ impl SpendGate {
     /// ends, as one whose cost isn't known is; a later turn's save, which never includes them,
     /// doesn't take them away.
     /// A ledger that can't be locked doesn't stop the save; the reservations then wait for the next.
-    pub(super) fn recorded_with(&self, carried: bool, save: impl FnOnce() -> Result<(), ToolError>) -> Result<(), ToolError> {
+    pub(super) fn recorded_with<T>(&self, carried: bool, save: impl FnOnce() -> Result<T, ToolError>) -> Result<T, ToolError> {
         let _lock = match lock(&self.root) {
             Ok(l) => Some(l),
             Err(e) => {
@@ -397,7 +397,7 @@ impl SpendGate {
                 return save();
             }
         };
-        save()?;
+        let saved = save()?;
         match read(&self.root) {
             Ok(mut ledger) => {
                 let before = ledger.clone();
@@ -415,7 +415,7 @@ impl SpendGate {
             }
             Err(e) => log::warn!("The spending ledger couldn't be read after the turn's cost was saved: {}", e.message),
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn settle(&self, id: &str, usd: f64, unknown: bool) {
@@ -675,7 +675,7 @@ mod tests {
         let gate = SpendGate::new(&root);
         let (_, ticket) = gate.hold_rest(0.0).unwrap();
         ticket.unwrap().settle(Some(3.0));
-        assert!(gate.recorded_with(true, || Err(ToolError::internal("disk full"))).is_err());
+        assert!(gate.recorded_with(true, || Err::<(), _>(ToolError::internal("disk full"))).is_err());
         let (rest, again) = gate.hold_rest(3.0).unwrap();
         assert!((rest - 2.0).abs() < 1e-9, "the $3 turn is taken off once: {rest}");
         again.unwrap().settle(Some(0.0));

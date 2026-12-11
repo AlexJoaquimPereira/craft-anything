@@ -960,7 +960,12 @@ impl ProjectUsage {
         if u.version > USAGE_VERSION {
             return Err(ToolError::unsupported(format!("{USAGE_FILE} was written by a newer Craft Anything, so it isn't changed.")));
         }
+        // A closure may clear the tally (a new attempt does), so raise the highest id it had before
+        // it runs: the next attempt must follow it, not reuse an id a cleared tally can't show.
+        let before = u.last_run_attempt().unwrap_or(0);
+        u.last_attempt = u.last_attempt.max(before);
         f(&mut u);
+        u.last_attempt = u.last_attempt.max(u.last_run_attempt().unwrap_or(0));
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&root.join(USAGE_FILE), &json)?;
@@ -2561,6 +2566,24 @@ mod tests {
         assert_eq!(u.last_attempt, 7);
         u.last_run = None;
         assert_eq!(u.run_tally().attempt, 8, "the next attempt follows the installed one");
+    }
+
+    /// Clearing a tally that was installed through `update` keeps the highest id it carried, so a
+    /// later attempt can't reuse one an earlier record showed.
+    #[test]
+    fn clearing_a_tally_installed_through_update_keeps_its_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed =
+            ProjectUsage::update(dir.path(), |u| u.last_run = Some(RunUsage { attempt: 7, ..RunUsage::default() })).unwrap().expect("the installed attempt");
+        assert_eq!(installed, 7);
+
+        ProjectUsage::update(dir.path(), |u| u.last_run = None).unwrap();
+        let cleared = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(cleared.last_run.is_none(), "the tally is cleared");
+        assert_eq!(cleared.last_attempt, 7, "the id it carried is kept");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(next, 8, "the next attempt follows the cleared one");
     }
 
     /// A build turn is part of the latest run; a question's turn is only a project total.

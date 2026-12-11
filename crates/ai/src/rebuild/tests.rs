@@ -3637,6 +3637,31 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
 }
 
+/// A bill whose turn's save didn't fail (a question or another external cost) belongs only in the
+/// project totals: it must not add a builder turn to the run, nor bring back a tally the unstarted
+/// run cleared.
+#[test]
+fn a_bill_without_a_pending_turn_adds_no_run_turn() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending: false });
+    worker.spend.unsaved_billed_usd = 0.25;
+    worker.record_usage(None);
+
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    assert!(u.last_run.is_none(), "an external bill doesn't recreate the run tally: {:?}", u.last_run);
+    assert!((u.api_billed_usd - 0.25).abs() < 1e-9, "the bill is still counted in the project: {u:?}");
+    assert!(u.tokens_incomplete, "its tokens were lost, so the project says so");
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0, "the flushed bill isn't kept for another save");
+}
+
 /// A failed first turn is recovered by the next successful update even when that update is
 /// `record_usage(None)`, and a later turn appends to the recovered tally without counting the
 /// bill twice.

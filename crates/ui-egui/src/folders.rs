@@ -438,6 +438,57 @@ mod tests {
         assert!(app.projects.iter().any(|w| w.manifest.note == "newer"));
     }
 
+    /// A write to the open project keeps projects reads from seeing the file before it: a read
+    /// already under way is dropped, none starts while the write runs, and one starts after.
+    #[test]
+    fn a_project_write_stops_project_reads_until_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.refresh_projects();
+        let read = app.projects_read;
+        let jobs = app.jobs.list.len();
+
+        // The app starts a write to the open project.
+        app.workspace_writes.insert(99);
+        app.refresh_projects();
+        assert!(app.projects_read > read, "the read under way is invalidated");
+        assert_eq!(app.jobs.list.len(), jobs, "no read starts while the project is being written");
+
+        // The read that began before the write finishes now; it can't apply its older list.
+        let mut stale = ws.clone();
+        stale.manifest.note = "before the save".into();
+        app.handle_done(crate::jobs::Finished {
+            job: 98,
+            result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(ws.clone())), read }),
+        });
+        assert!(app.projects.iter().all(|p| p.manifest.note != "before the save"), "the older read doesn't apply");
+
+        // The write finished: one read starts now, from the project as it is.
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Nothing) });
+        assert_eq!(app.jobs.list.len(), jobs + 1, "the read starts after the write");
+        assert!(app.jobs.list.iter().any(|j| j.title == "Read projects"), "the new read is running");
+    }
+
+    /// A write is tracked only for the project shown: a read-only tool, a write to another
+    /// project, or a call naming no project must not hold the projects list back.
+    #[test]
+    fn only_writes_to_the_open_project_are_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let other = Workspace::create(&projects, "Other", "Make other", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+
+        assert!(app.writes_open_workspace("project_approvals_set", &serde_json::json!({"project": ws.root})));
+        assert!(!app.writes_open_workspace("project_list", &serde_json::json!({"project": ws.root})), "a read-only tool isn't a write");
+        assert!(!app.writes_open_workspace("project_approvals_set", &serde_json::json!({"project": other.root})), "another project isn't the open one");
+        assert!(!app.writes_open_workspace("project_approvals_set", &serde_json::json!({})), "no project named");
+    }
+
     /// A refreshed active project from Done::Projects becomes the open workspace, so a reopen
     /// keeps its newer manifest instead of the older in-memory copy.
     #[test]

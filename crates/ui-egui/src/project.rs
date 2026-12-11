@@ -64,10 +64,17 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 // ---- controller -------------------------------------------------------------------------------
 
 impl CraftApp {
+    /// Read the project list from disk. A write this app started to the open project is waited
+    /// out first, so the list can't show the file from before it.
     pub fn refresh_projects(&mut self) {
         let locations = self.settings.project_locations();
         let active = self.workspace.clone().map(Box::new);
         self.projects_read = self.projects_read.wrapping_add(1);
+        if !self.workspace_writes.is_empty() {
+            // A tool is writing the open project's files. A read now could see the file from
+            // before that write, so it starts when the last write finishes (in `handle_done`).
+            return;
+        }
         let read = self.projects_read;
         self.jobs.spawn("Read projects", false, move |_| Ok(Done::Projects { projects: Workspace::list_in(&locations), active, read }));
     }
@@ -658,7 +665,11 @@ impl CraftApp {
                 }
                 RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
                     clock.saved_again(root, true);
-                    let attempt = self.usage_attempt.get(root).copied().or_else(|| clock.saved.last_run_attempt());
+                    // Only the UsageSaved that came with this turn can say which saved attempt it
+                    // belongs to. Take it so a later turn whose save was lost can't reuse it;
+                    // falling back to the saved record would tie an older attempt's turn to a
+                    // newer one, so the saved tally wins on reopen when no event named it.
+                    let attempt = self.usage_attempt.remove(root);
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
                     self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
                     self.last_run.entry(root.clone()).or_default().add_turn_at(
@@ -3667,6 +3678,92 @@ mod tests {
         app.poll_run();
         assert!(!app.last_run.contains_key(&ws.root), "the delayed old event doesn't supersede newer saved usage");
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+    }
+
+    /// A turn whose UsageSaved never arrived must not borrow the saved record's attempt: the live
+    /// tally keeps no attempt, so reopening keeps the saved tally instead of an unclaimed live one.
+    #[test]
+    fn a_turn_without_its_usage_save_keeps_no_saved_attempt() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut saved = RunUsage { attempt: 3, ..RunUsage::default() };
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        app.conversation_jobs.bookkeeping.push((
+            ws.root.clone(),
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 7,
+                output_tokens: 2,
+                tokens_unknown: false,
+                cost_usd: Some(0.01),
+                cost_is_estimate: false,
+            }),
+        ));
+        app.poll_run();
+        let live = app.last_run.get(&ws.root).expect("the turn makes a live tally");
+        assert_eq!(live.attempt(), None, "no UsageSaved named the saved attempt for this turn");
+
+        app.workspace = None;
+        app.open_workspace(ws.clone());
+        assert!(!app.last_run.contains_key(&ws.root), "the saved tally wins when the live one has no attempt");
+    }
+
+    /// A UsageSaved from an earlier turn doesn't identify a later turn whose own save was lost:
+    /// that turn keeps no attempt, so the saved tally wins on reopen.
+    #[test]
+    fn a_turn_without_its_own_usage_save_does_not_reuse_an_earlier_one() {
+        use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut saved = RunUsage { attempt: 3, ..RunUsage::default() };
+        saved.add_turn(9_000, 3_000, false, Some(0.25), false);
+        ProjectUsage::update(&ws.root, |u| u.last_run = Some(saved)).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        // The first turn's own save identifies it. Only the later turn's save is lost, so no event
+        // identifies it; taking the first turn's attempt would wrongly keep the live tally.
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::UsageSaved { attempt: Some(3) }));
+        app.conversation_jobs.bookkeeping.push((
+            ws.root.clone(),
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 7,
+                output_tokens: 2,
+                tokens_unknown: false,
+                cost_usd: Some(0.01),
+                cost_is_estimate: false,
+            }),
+        ));
+        app.poll_run();
+        let live = app.last_run.get(&ws.root).expect("the first turn makes a live tally");
+        assert_eq!(live.attempt(), Some(3), "the first turn's own save identifies it");
+
+        app.conversation_jobs.bookkeeping.push((
+            ws.root.clone(),
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: 7,
+                output_tokens: 2,
+                tokens_unknown: false,
+                cost_usd: Some(0.01),
+                cost_is_estimate: false,
+            }),
+        ));
+        app.poll_run();
+        let live = app.last_run.get(&ws.root).expect("the later turn stays in the live tally");
+        assert_eq!(live.attempt(), None, "an earlier turn's attempt doesn't identify this one");
+
+        app.workspace = None;
+        app.open_workspace(ws.clone());
+        assert!(!app.last_run.contains_key(&ws.root), "the saved tally wins when this turn has no attempt");
     }
 
     /// Two attempts with the same figures are still different attempts: the attempt id, not the

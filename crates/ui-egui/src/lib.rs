@@ -52,7 +52,7 @@ pub mod workbench;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
-use craft_anything_engine::{CallOptions, Caller, Consent, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
+use craft_anything_engine::{CallOptions, Caller, Consent, Effects, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use state::{CenterTab, ChatItem, ConsentAnswer, Fill, GameJob, RailKind, Screen, UiState};
@@ -649,6 +649,10 @@ pub struct CraftApp {
     /// The newest projects read started. Reads can finish out of order, so one that began
     /// earlier must not put its older list (or active workspace) back over a newer one.
     projects_read: u64,
+    /// Writes to the open project's files that this app started but hasn't seen finish, by job.
+    /// A projects read started while one is in flight could see the file from before it, so no
+    /// read starts until the last write finishes (see `refresh_projects` and `handle_done`).
+    workspace_writes: std::collections::HashSet<u64>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -836,6 +840,7 @@ impl CraftApp {
             workspace: None,
             conversation_jobs: Default::default(),
             projects_read: 0,
+            workspace_writes: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1258,6 +1263,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let writes = self.writes_open_workspace(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
                 let mut s = engine.session();
@@ -1278,6 +1284,11 @@ impl CraftApp {
             let result = engine.call(&id, params.clone(), opts);
             Ok(Done::Tool { tool: id, params, route, result, detach_workspace, detached_no_target: false })
         });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
         if chat {
             self.chat_jobs.push(job);
         }
@@ -1297,10 +1308,14 @@ impl CraftApp {
         self.act_with(tool, params, title, true)
     }
 
+    /// As [`CraftApp::act`], letting the caller decide whether to detach any attached build
+    /// workspace's `investigation.cany` before the tool runs. A tool that writes the open project
+    /// is tracked until it finishes, so project reads don't race it.
     pub(crate) fn act_with(&mut self, tool: &'static str, params: Value, title: String, detach_workspace: bool) -> u64 {
         let engine = self.engine.clone();
         let scope = params.clone();
-        self.jobs.spawn(title, false, move |j| {
+        let writes = self.writes_open_workspace(tool, &params);
+        let job = self.jobs.spawn(title, false, move |j| {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
             }
@@ -1308,7 +1323,28 @@ impl CraftApp {
             let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone()).with_progress(&progress);
             let result = engine.call(tool, params, opts).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
             Ok(Done::Acted { tool, params: scope, result })
-        })
+        });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
+        job
+    }
+
+    /// Whether a tool call writes the open project's saved files: its effects say it writes, and
+    /// its `project` names the project shown. A projects read started while it runs must not race
+    /// it, so `refresh_projects` waits until it finishes.
+    fn writes_open_workspace(&self, tool: &str, params: &Value) -> bool {
+        let Some(ws) = &self.workspace else { return false };
+        let Some(spec) = self.engine.registry().get(tool) else { return false };
+        if !spec.effects.intersects(Effects::WRITES_FILESYSTEM) {
+            return false;
+        }
+        params
+            .get("project")
+            .and_then(Value::as_str)
+            .is_some_and(|project| craft_anything_engine::workspace::normalized(Path::new(project)) == craft_anything_engine::workspace::normalized(&ws.root))
     }
 
     /// Open a browser window on a website for the person to sign in to it themselves, so studies
@@ -2045,6 +2081,12 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        // A project write that just finished may have changed the open project's saved entry.
+        // A projects read started before it could hold the file from before it, so start a new
+        // one now (or when the last of several writes finishes, see `refresh_projects`).
+        if self.workspace_writes.remove(&job) {
+            self.refresh_projects();
+        }
         let checked_agent = self.agent_connection_jobs.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
