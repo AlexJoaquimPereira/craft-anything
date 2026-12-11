@@ -561,6 +561,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -710,6 +711,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1822,6 +1824,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -2034,6 +2037,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3578,6 +3582,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
     }
 }
 
@@ -4326,6 +4331,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4372,6 +4378,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4414,6 +4421,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4576,6 +4584,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4644,6 +4653,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4814,6 +4824,40 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
     let b = brief(&ws, "app", false, false, None, false, None);
     assert!(b.contains(kinds::RUNS_BRIEF) && !b.contains("Give the program a `--screenshot"), "{b}");
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
+    // Pictures of a console original don't ask for a screenshot it can't take.
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains("reference/picture-1.png") && !b.contains("--screenshot"), "{b}");
+    assert!(!pictures_reminder(&ws, true).contains("screenshot"));
+}
+
+#[test]
+fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Tally", "Build a word counter", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    // Something that builds and has no --screenshot option, so the picture check would fail it.
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Tally</h1>").unwrap();
+    let ids = |ws: &Workspace| check_worker(ws, false).run_checks(ws, &AppKind, 1).unwrap().into_iter().map(|c| c.check).collect::<Vec<_>>();
+
+    ws.manifest.stack = "Rust (console)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains(kinds::CONSOLE_BRIEF) && !b.contains("--screenshot"), "{b}");
+    for sees in [true, false] {
+        assert!(!pictures_reminder(&ws, sees).contains("screenshot"), "{sees}");
+    }
+    assert_eq!(ids(&ws), ["build"]);
+
+    ws.manifest.stack = "Rust + egui (eframe)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, true, None, false, None);
+    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::CONSOLE_BRIEF), "a windowed app is still pictured: {b}");
+    assert!(pictures_reminder(&ws, true).contains("fresh screenshot"));
+    assert_eq!(ids(&ws), ["build", "app-screenshot"]);
 }
 
 #[test]
@@ -4896,6 +4940,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5359,6 +5404,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5418,6 +5464,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5488,6 +5535,7 @@ fn the_builders_conversation_travels_with_the_project() {
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5569,6 +5617,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         kept_checks: Mutex::default(),
         long_step: Default::default(),
         spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5666,6 +5715,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             kept_checks: Mutex::default(),
             long_step: Default::default(),
             spend: Default::default(),
+            gate: None,
             assets: false,
             usage: None,
             self_check: None,

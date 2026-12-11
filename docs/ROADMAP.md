@@ -542,12 +542,33 @@ Every round spends the person's money or quota. One that can't do anything shoul
       a limit set, a key-billed turn with no price or no usage, or an unreadable usage.json,
       stops and asks: it never counts as money left. Only our own loop on a paid service is
       key-billed here; a coding agent's cost is an estimate, held by the next line
-- [ ] Hold the limit in each backend: the built-in API loop reserves each request's worst case
+- [x] Hold the limit in each backend: the built-in API loop reserves each request's worst case
       (estimated input plus `max_tokens`, compaction and retries included) in a per-project
       ledger under a file lock (builds run in their own process, #1972), and settles it against
       the real cost. Claude Code on an API key gets the rest of the budget as
       `--max-budget-usd`. Other agents are checked between turns, and the app says one turn may
-      go over
+      go over. The ledger is `inbox/spending-holds.json` under `inbox/spending.lock`
+      (`rebuild/ledger.rs`; a run's reservations settled at a known cost leave once a saved turn
+      report carrying a cost includes them, a request turned away or never sent settles at
+      nothing, and one whose cost isn't recorded is kept until the run ends in its own process;
+      another process counts a reservation only for two hours after its process last changed the
+      ledger, so a run that changes nothing for that long, one waiting on an unanswered question,
+      can have its reservations missed by another build of the project, and one a dead process
+      left lapses then). Claude Code's cap is held in the same ledger for its turn, so another
+      build isn't given the same money; a held-back request asks on the
+      spending card mid-turn (or stops under Auto mode) and the turn carries on from it. A coding
+      agent counts as on a key when its own sign-in check says so (`claude auth status` for
+      Claude Code); its reported cost then counts as billed, Claude Code is given what is left as
+      `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
+      of its own is said in the feed, the limits card, the project page and Settings to be checked
+      between turns, one of which may go over
+- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
+      project page, Settings and the feed say the limit doesn't hold it
+- [ ] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
+      its spending hold priced: today only OpenRouter's requests carry one (after it says what a
+      key can afford, clamped to the request's bound), and servers differ on the field
+      (`max_tokens`, `max_completion_tokens`), so each needs checking before it is sent
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -2116,10 +2137,15 @@ Owner: maintainers · Status: in progress
       room run, with a note on stderr; any other value (an older app's `1`) counts as Clean room.
       An MCP client or agent that starts a new project with `generate_assets` (or an agent's
       `rebuild --generate-assets`) gets it off, and is told so
-- [ ] One lock for every save of `craft.json`. A save of the person's fields re-reads the file
+- [x] One lock for every save of `craft.json`. A save of the person's fields re-reads the file
       and then writes it, and a save from another process between the two is lost: an agent
       lowering the asset budget could replace a still lower one the person saved in that moment.
-      Every writer takes one project file lock for the read and the write (review of #2773)
+      Every writer takes `<project>/inbox/craft.lock` for the read and the write, waiting up to
+      two seconds before it reports a busy project and writes nothing (review of #2773)
+- [x] #2881: a save never writes over a `craft.json` it can't read. `Workspace::save` and
+      `set_person` re-read the file to keep the person's fields, and wrote the run's older copy
+      anyway when that read failed; they now return the read error and write nothing, as
+      `try_set_person` did. A project with no file yet is still written
 - [x] A builder can't save a generated picture or model over Craft Anything's own records or
       outside app/ through another spelling of a name (a trailing dot or space, `:`, a short name
       like `NAME~1`), another letter case or a link, nor over a folder; a picture a 3D model is
