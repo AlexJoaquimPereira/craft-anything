@@ -1734,7 +1734,7 @@ mod tests {
                     let mut next_first = 0usize;
                     for block in &graph.blocks {
                         assert_eq!(block.first, next_first, "blocks must be contiguous and ordered: {block:?}");
-                        let Some(end) = block.first.checked_add(block.count) else { break };
+                        let end = block.first.checked_add(block.count).expect("block range overflows usize");
                         assert!(end <= function.insns.len(), "block range outside the function: {block:?}");
                         assert!(block.successors.iter().all(|successor| starts.contains(successor)), "successor is not a block start: {block:?}");
                         next_first = end;
