@@ -3380,6 +3380,7 @@ Owner: open · Status: in progress
       loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
       a call graph from direct calls, with calls to imports kept as edges to the import (#175,
       second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+      — claimed: AlexJoaquimPereira, branch feature/r3.11-wasm-cfg
 - [ ] List and show WebAssembly functions through the existing native function tools in Clean
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
