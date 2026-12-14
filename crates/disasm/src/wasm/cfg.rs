@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use craft_anything_formats::wasm::{WasmImport, WasmReport};
 use serde::Serialize;
+use wasmparser::{Parser, Payload, TypeRef};
 
 use super::{FunctionMeta, RawCall, WasmCode, WasmFunctionCode};
 use crate::decode::{Flow, Insn, Op};
@@ -217,35 +219,19 @@ const LIMIT_HANDLER: &str = "an exception handler target could not be resolved t
 const LIMIT_OPEN: &str = "a structured control construct was left open when decoding stopped";
 const LIMIT_EXCEPTIONS: &str = "exception edges are recorded on constructs, not as CFG successors yet";
 const LIMIT_UNKNOWN_CALL: &str = "a direct call targets a function missing from the module listing";
-const LIMIT_IMPORTS: &str = "function import names are unavailable because the module's import listing is incomplete";
+const LIMIT_IMPORTS: &str = "some function import names are unavailable because the module's import listing is incomplete";
 const LIMIT_FALL_OFF: &str = "decoded code ends before a terminating operator";
 const LIMIT_INDIRECT_JUMP: &str = "an unresolved indirect jump has no decoded targets";
 
 /// Build the public analysis from the decode pass, keeping every omission honest in limitations.
-pub(super) fn build(
-    report: craft_anything_formats::wasm::WasmReport,
-    code: WasmCode,
-    meta: Vec<FunctionMeta>,
-    ctl: &dyn Control,
-) -> Result<WasmAnalysis, DisasmError> {
+pub(super) fn build(data: &[u8], report: WasmReport, code: WasmCode, meta: Vec<FunctionMeta>, ctl: &dyn Control) -> Result<WasmAnalysis, DisasmError> {
     if ctl.cancelled() {
         return Err(DisasmError::Cancelled);
     }
     let mut limitations = BTreeSet::new();
-    let function_imports: Vec<&craft_anything_formats::wasm::WasmImport> = report.imports.iter().filter(|import| import.kind == "func").collect();
-    let imports_complete = usize::try_from(report.imported_functions).ok() == Some(function_imports.len());
-    let mut imports = Vec::new();
-    if imports_complete {
-        for (position, import) in function_imports.iter().enumerate() {
-            let Ok(index) = u32::try_from(position) else { break };
-            imports.push(WasmImportedFunction {
-                index,
-                module: Some(import.module.clone()),
-                name: Some(import.name.clone()),
-                signature: Some(import.signature.clone()),
-            });
-        }
-    } else if report.imported_functions > 0 || !function_imports.is_empty() {
+    let (imports, imports_incomplete) = collect_imports(data, &report.imports, ctl)?;
+    let expected_imports = usize::try_from(report.imported_functions).ok();
+    if imports_incomplete || expected_imports != Some(imports.len()) {
         limitations.insert(LIMIT_IMPORTS.to_string());
     }
     let defined: HashMap<u32, u64> = report.functions.iter().map(|function| (function.index, function.body_offset)).collect();
@@ -281,8 +267,81 @@ pub(super) fn build(
             }
         }
     }
+    if ctl.cancelled() {
+        return Err(DisasmError::Cancelled);
+    }
     let truncated = code.truncated;
     Ok(WasmAnalysis { code, functions, imports, call_graph, indirect_calls, truncated, limitations: limitations.into_iter().collect() })
+}
+
+/// Retain only function imports that the module listing kept, carrying each one's original
+/// function index. Raw imports are read with `wasmparser` so omitted entries are never mistaken
+/// for positional indices; all text still comes from the retained listing.
+fn collect_imports(data: &[u8], retained: &[WasmImport], ctl: &dyn Control) -> Result<(Vec<WasmImportedFunction>, bool), DisasmError> {
+    let mut imports = Vec::new();
+    let mut next_retained = 0usize;
+    let mut omitted = false;
+    let mut parse_failed = false;
+    let mut next_function = 0u32;
+    let mut checked = 0usize;
+    for payload in Parser::new(0).parse_all(data) {
+        if checked.is_multiple_of(1024) && ctl.cancelled() {
+            return Err(DisasmError::Cancelled);
+        }
+        checked = checked.saturating_add(1);
+        match payload {
+            Ok(Payload::Version { .. }) | Ok(Payload::TypeSection(_)) | Ok(Payload::CustomSection(_)) => {}
+            Ok(Payload::ImportSection(reader)) => {
+                let mut scanned = 0usize;
+                for import in reader.into_imports() {
+                    if scanned.is_multiple_of(1024) && ctl.cancelled() {
+                        return Err(DisasmError::Cancelled);
+                    }
+                    scanned = scanned.saturating_add(1);
+                    let Ok(import) = import else {
+                        parse_failed = true;
+                        break;
+                    };
+                    let (kind, type_index, function_index) = match import.ty {
+                        TypeRef::Func(type_index) | TypeRef::FuncExact(type_index) => {
+                            let function_index = next_function;
+                            next_function = next_function.saturating_add(1);
+                            ("func", Some(type_index), Some(function_index))
+                        }
+                        TypeRef::Table(_) => ("table", None, None),
+                        TypeRef::Memory(_) => ("memory", None, None),
+                        TypeRef::Global(_) => ("global", None, None),
+                        TypeRef::Tag(tag) => ("tag", Some(tag.func_type_idx), None),
+                    };
+                    let matched = retained.get(next_retained).is_some_and(|entry| {
+                        entry.kind == kind && entry.module.as_str() == import.module && entry.name.as_str() == import.name && entry.type_index == type_index
+                    });
+                    if matched {
+                        if let Some(entry) = retained.get(next_retained) {
+                            if let Some(index) = function_index {
+                                imports.push(WasmImportedFunction {
+                                    index,
+                                    module: Some(entry.module.clone()),
+                                    name: Some(entry.name.clone()),
+                                    signature: Some(entry.signature.clone()),
+                                });
+                            }
+                            next_retained = next_retained.saturating_add(1);
+                        }
+                    } else if function_index.is_some() {
+                        omitted = true;
+                    }
+                }
+                break;
+            }
+            Ok(_) => break,
+            Err(_) => {
+                parse_failed = true;
+                break;
+            }
+        }
+    }
+    Ok((imports, omitted || parse_failed || next_retained < retained.len()))
 }
 
 /// Partition one decoded function into basic blocks and attach its structured constructs.
@@ -306,6 +365,7 @@ fn analyze_function(
         })
         .collect();
     let branch_tables: HashSet<u64> = meta.branch_tables.iter().copied().collect();
+    let conditional_jumps: HashSet<u64> = meta.unresolved_conditionals.iter().copied().collect();
     let mut leaders = BTreeSet::new();
     if let Some(first) = insns.first() {
         leaders.insert(first.addr);
@@ -337,8 +397,13 @@ fn analyze_function(
             leaders.insert(next.addr);
         }
     }
+    let mut checked_handlers = 0usize;
     for construct in &meta.constructs {
         for handler in &construct.handlers {
+            if checked_handlers.is_multiple_of(4096) && ctl.cancelled() {
+                return Err(DisasmError::Cancelled);
+            }
+            checked_handlers = checked_handlers.saturating_add(1);
             if let Some(target) = handler.target {
                 if addresses.contains(&target) {
                     leaders.insert(target);
@@ -367,7 +432,7 @@ fn analyze_function(
         }
         let Some(last_insn) = next.checked_sub(1).and_then(|index| insns.get(index)) else { break };
         let next_addr = insns.get(next).map(|insn| insn.addr);
-        let (terminator, successors) = block_exit(last_insn, next_addr, &leaders, &calls, &branch_tables, limitations);
+        let (terminator, successors) = block_exit(last_insn, next_addr, &leaders, &calls, &branch_tables, &conditional_jumps, limitations);
         blocks.push(WasmBlock { start: start_insn.addr, end: last_insn.end(), first, count: next.saturating_sub(first), successors, terminator });
         if next <= first {
             break;
@@ -401,6 +466,7 @@ fn block_exit(
     leaders: &BTreeSet<u64>,
     calls: &HashMap<u64, RawCall>,
     branch_tables: &HashSet<u64>,
+    conditional_jumps: &HashSet<u64>,
     limitations: &mut BTreeSet<String>,
 ) -> (WasmTerminator, Vec<u64>) {
     if let Some(call) = calls.get(&last.addr) {
@@ -443,7 +509,17 @@ fn block_exit(
         Flow::IndirectJump { .. } => {
             if !branch_tables.contains(&last.addr) {
                 limitations.insert(LIMIT_INDIRECT_JUMP.to_string());
-                return (WasmTerminator::Unknown, Vec::new());
+                if !conditional_jumps.contains(&last.addr) {
+                    return (WasmTerminator::Unknown, Vec::new());
+                }
+                let mut successors = Vec::new();
+                let mut seen = BTreeSet::new();
+                if let Some(next_addr) = next_addr {
+                    push_successor(&mut successors, &mut seen, next_addr, leaders, limitations);
+                } else {
+                    limitations.insert(LIMIT_FALL_OFF.to_string());
+                }
+                return if successors.is_empty() { (WasmTerminator::Unknown, successors) } else { (WasmTerminator::Branch, successors) };
             }
             let mut successors = Vec::new();
             let mut seen = BTreeSet::new();
@@ -472,5 +548,78 @@ fn push_successor(successors: &mut Vec<u64>, seen: &mut BTreeSet<u64>, target: u
     }
     if seen.insert(target) {
         successors.push(target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoControl;
+
+    fn leb(out: &mut Vec<u8>, mut value: usize) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            out.push(byte | if value == 0 { 0 } else { 0x80 });
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn section(module: &mut Vec<u8>, id: u8, body: &[u8]) {
+        module.push(id);
+        leb(module, body.len());
+        module.extend_from_slice(body);
+    }
+
+    fn import_module() -> Vec<u8> {
+        let mut module = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut module, 1, &[1, 0x60, 0, 0]);
+        let mut imports = vec![4u8];
+        imports.extend_from_slice(&[3, b'e', b'n', b'v', 1, b'a', 0, 0]);
+        imports.extend_from_slice(&[3, b'e', b'n', b'v', 6, b'h', b'i', b'd', b'd', b'e', b'n', 0, 0]);
+        imports.extend_from_slice(&[3, b'e', b'n', b'v', 1, b't', 1, 0x70, 0, 0]);
+        imports.extend_from_slice(&[3, b'e', b'n', b'v', 1, b'b', 0, 0]);
+        section(&mut module, 2, &imports);
+        module
+    }
+
+    fn import(module: &str, name: &str, kind: &'static str, type_index: Option<u32>, signature: &str) -> WasmImport {
+        WasmImport { module: module.into(), name: name.into(), kind, type_index, signature: signature.into() }
+    }
+
+    #[test]
+    fn retained_imports_keep_their_original_function_indices() {
+        let data = import_module();
+        let partial = vec![
+            import("env", "a", "func", Some(0), "() -> ()"),
+            import("env", "t", "table", None, "table min 0"),
+            import("env", "b", "func", Some(0), "() -> ()"),
+        ];
+        let (imports, incomplete) = collect_imports(&data, &partial, &NoControl).unwrap();
+        assert!(incomplete);
+        assert_eq!(imports.iter().map(|entry| (entry.index, entry.name.as_deref())).collect::<Vec<_>>(), [(0, Some("a")), (2, Some("b"))]);
+
+        let all = vec![
+            import("env", "a", "func", Some(0), "() -> ()"),
+            import("env", "hidden", "func", Some(0), "() -> ()"),
+            import("env", "t", "table", None, "table min 0"),
+            import("env", "b", "func", Some(0), "() -> ()"),
+        ];
+        let (imports, incomplete) = collect_imports(&data, &all, &NoControl).unwrap();
+        assert!(!incomplete);
+        assert_eq!(imports.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn import_collection_honours_cancellation() {
+        struct Stop;
+        impl Control for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+        }
+        assert_eq!(collect_imports(&import_module(), &[], &Stop), Err(DisasmError::Cancelled));
     }
 }

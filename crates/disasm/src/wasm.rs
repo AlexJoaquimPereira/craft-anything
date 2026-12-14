@@ -88,6 +88,7 @@ struct FunctionMeta {
     constructs: Vec<WasmConstruct>,
     calls: Vec<RawCall>,
     branch_tables: Vec<u64>,
+    unresolved_conditionals: Vec<u64>,
     handlers: usize,
 }
 
@@ -119,8 +120,8 @@ pub struct WasmFunctionCode {
     pub table_targets: usize,
     /// The body was read to its final `end` with every branch target resolved.
     pub complete: bool,
-    /// Decoding stopped at an operator limit, a `br_table` kept only some of its targets, or an
-    /// exception-handler limit left some handlers out.
+    /// Decoding stopped at an operator limit, a `br_table` kept only some of its targets, or
+    /// analysis stopped at an exception-handler limit.
     pub truncated: bool,
     /// Why decoding stopped early, with the file offset where it did.
     pub error: Option<String>,
@@ -158,18 +159,22 @@ struct Decoded {
 
 /// Decode every function body of a core WebAssembly module.
 pub fn decode_module(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Result<WasmCode, DisasmError> {
-    decode_inner(data, limits, ctl).map(|decoded| decoded.code)
+    decode_inner(data, limits, ctl, false).map(|decoded| decoded.code)
 }
 
 /// Decode a core WebAssembly module and build its basic blocks, CFGs and direct-call graph.
 pub fn analyze_module(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Result<WasmAnalysis, DisasmError> {
-    let decoded = decode_inner(data, limits, ctl)?;
-    cfg::build(decoded.report, decoded.code, decoded.meta, ctl)
+    if ctl.cancelled() {
+        return Err(DisasmError::Cancelled);
+    }
+    let decoded = decode_inner(data, limits, ctl, true)?;
+    cfg::build(data, decoded.report, decoded.code, decoded.meta, ctl)
 }
 
-/// Shared decode pass: the module report, decoded bodies and the structured metadata needed by
-/// [`analyze_module`].
-fn decode_inner(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Result<Decoded, DisasmError> {
+/// Shared decode pass: the module report, decoded bodies, and (only for [`analyze_module`]) the
+/// structured metadata and handler budget. The linear decode path keeps no metadata and ignores
+/// the analysis handler cap.
+fn decode_inner(data: &[u8], limits: &WasmLimits, ctl: &dyn Control, collect_meta: bool) -> Result<Decoded, DisasmError> {
     let report = craft_anything_formats::wasm::inspect(data).map_err(DisasmError::Format)?;
     if report.encoding != "module" {
         return Err(DisasmError::Unsupported(format!("WebAssembly {}: only core modules have a code section to decode", report.encoding)));
@@ -192,7 +197,7 @@ fn decode_inner(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Result<D
         if out.functions.len() >= limits.max_functions
             || out.total_insns >= limits.max_total_insns
             || out.total_targets >= limits.max_total_targets
-            || total_handlers >= limits.max_handlers
+            || (collect_meta && total_handlers >= limits.max_handlers)
         {
             out.truncated = true;
             break;
@@ -200,15 +205,17 @@ fn decode_inner(data: &[u8], limits: &WasmLimits, ctl: &dyn Control) -> Result<D
         let budget = Budget {
             insns: limits.max_insns_per_function.min(limits.max_total_insns.saturating_sub(out.total_insns)),
             targets: limits.max_total_targets.saturating_sub(out.total_targets),
-            handlers: limits.max_handlers.saturating_sub(total_handlers),
+            handlers: if collect_meta { limits.max_handlers.saturating_sub(total_handlers) } else { usize::MAX },
         };
-        let (code, function_meta) = decode_function(data, f.index, f.name.clone(), f.body_offset, f.body_size, &bodies, limits, budget, ctl)?;
+        let (code, function_meta) = decode_function(data, f.index, f.name.clone(), f.body_offset, f.body_size, &bodies, limits, budget, ctl, collect_meta)?;
         out.total_insns = out.total_insns.saturating_add(code.insns.len());
         out.total_targets = out.total_targets.saturating_add(code.table_targets);
-        total_handlers = total_handlers.saturating_add(function_meta.handlers);
+        if collect_meta {
+            total_handlers = total_handlers.saturating_add(function_meta.handlers);
+            meta.push(function_meta);
+        }
         out.truncated |= code.truncated;
         out.functions.push(code);
-        meta.push(function_meta);
     }
     Ok(Decoded { report, code: out, meta })
 }
@@ -278,6 +285,7 @@ fn decode_function(
     limits: &WasmLimits,
     budget: Budget,
     ctl: &dyn Control,
+    collect_meta: bool,
 ) -> Result<(WasmFunctionCode, FunctionMeta), DisasmError> {
     let mut code = WasmFunctionCode {
         index,
@@ -364,7 +372,7 @@ fn decode_function(
             left: budget.targets.saturating_sub(code.table_targets),
             handlers: budget.handlers.saturating_sub(meta.handlers),
         };
-        match control(&op, &mut insn, &mut code.insns, start, &mut stack, bodies, tables, &mut meta) {
+        match control(&op, &mut insn, &mut code.insns, start, &mut stack, bodies, tables, &mut meta, collect_meta) {
             Ok(Step::Next) => {}
             Ok(Step::FunctionEnd) => ended = true,
             Ok(Step::Targets { kept, cut: false }) => code.table_targets = code.table_targets.saturating_add(kept),
@@ -405,8 +413,24 @@ fn decode_function(
         insn.ops.retain(|o| *o != Op::Addr(UNRESOLVED));
         unresolved |= insn.ops.len() != before;
         if matches!(insn.flow, Flow::Jump { target: UNRESOLVED } | Flow::Cond { target: UNRESOLVED }) {
+            if collect_meta && matches!(insn.flow, Flow::Cond { .. }) {
+                meta.unresolved_conditionals.push(insn.addr);
+            }
             insn.flow = Flow::IndirectJump { slot: None };
             unresolved = true;
+        }
+    }
+    if collect_meta {
+        // A legacy handler marker's body starts at the next operator; clear it when decoding
+        // stopped before retaining that operator.
+        for construct in &mut meta.constructs {
+            for handler in &mut construct.handlers {
+                if let Some(body) = handler.body
+                    && code.insns.binary_search_by_key(&body, |insn| insn.addr).is_err()
+                {
+                    handler.body = None;
+                }
+            }
         }
     }
     code.complete = ended && code.error.is_none() && !unresolved && !code.truncated;
@@ -500,11 +524,25 @@ fn resolve_handler(stack: &mut [Frame], meta: &mut FunctionMeta, construct: usiz
     }
 }
 
-/// Record a new structured construct and push its matching control-flow frame.
-fn open_construct(stack: &mut Vec<Frame>, meta: &mut FunctionMeta, frame: FrameKind, kind: WasmConstructKind, start: u64, if_fix: Option<Fix>) {
-    let construct = meta.constructs.len();
-    meta.constructs.push(WasmConstruct { kind, start, end: None, else_at: None, handlers: Vec::new() });
-    stack.push(Frame { kind: frame, start, construct: Some(construct), if_fix, pending: Vec::new() });
+/// Record a new structured construct (when collecting analysis metadata) and push its matching
+/// control-flow frame.
+fn open_construct(
+    stack: &mut Vec<Frame>,
+    meta: &mut FunctionMeta,
+    frame: FrameKind,
+    kind: WasmConstructKind,
+    start: u64,
+    if_fix: Option<Fix>,
+    collect_meta: bool,
+) {
+    let construct = if collect_meta {
+        let construct = meta.constructs.len();
+        meta.constructs.push(WasmConstruct { kind, start, end: None, else_at: None, handlers: Vec::new() });
+        Some(construct)
+    } else {
+        None
+    };
+    stack.push(Frame { kind: frame, start, construct, if_fix, pending: Vec::new() });
 }
 
 /// Close the innermost block at its `end` (at `end`): every branch and handler waiting on it lands
@@ -534,36 +572,45 @@ fn control(
     bodies: &HashMap<u32, u64>,
     tables: Tables,
     meta: &mut FunctionMeta,
+    collect_meta: bool,
 ) -> Result<Step, String> {
     let at = insns.len();
     match op {
-        Operator::Block { .. } => open_construct(stack, meta, FrameKind::Block, WasmConstructKind::Block, start, None),
-        Operator::Loop { .. } => open_construct(stack, meta, FrameKind::Loop, WasmConstructKind::Loop, start, None),
-        Operator::Try { .. } => open_construct(stack, meta, FrameKind::Try, WasmConstructKind::Try, start, None),
+        Operator::Block { .. } => open_construct(stack, meta, FrameKind::Block, WasmConstructKind::Block, start, None, collect_meta),
+        Operator::Loop { .. } => open_construct(stack, meta, FrameKind::Loop, WasmConstructKind::Loop, start, None, collect_meta),
+        Operator::Try { .. } => open_construct(stack, meta, FrameKind::Try, WasmConstructKind::Try, start, None, collect_meta),
         Operator::TryTable { try_table } => {
-            let construct = meta.constructs.len();
-            meta.constructs.push(WasmConstruct { kind: WasmConstructKind::TryTable, start, end: None, else_at: None, handlers: Vec::new() });
-            let mut kept = 0usize;
-            for catch in &try_table.catches {
-                if kept >= tables.handlers {
-                    break;
+            let construct = if collect_meta {
+                let construct = meta.constructs.len();
+                meta.constructs.push(WasmConstruct { kind: WasmConstructKind::TryTable, start, end: None, else_at: None, handlers: Vec::new() });
+                Some(construct)
+            } else {
+                None
+            };
+            let mut exhausted = false;
+            if let Some(construct) = construct {
+                let mut kept = 0usize;
+                for catch in &try_table.catches {
+                    if kept >= tables.handlers {
+                        break;
+                    }
+                    let (kind, tag, depth) = match catch {
+                        Catch::One { tag, label } => (WasmHandlerKind::Catch, Some(*tag), *label),
+                        Catch::OneRef { tag, label } => (WasmHandlerKind::CatchRef, Some(*tag), *label),
+                        Catch::All { label } => (WasmHandlerKind::CatchAll, None, *label),
+                        Catch::AllRef { label } => (WasmHandlerKind::CatchAllRef, None, *label),
+                    };
+                    let handler = meta.constructs.get(construct).map(|entry| entry.handlers.len()).unwrap_or(0);
+                    if let Some(entry) = meta.constructs.get_mut(construct) {
+                        entry.handlers.push(WasmHandler { kind, at: start, tag, depth: Some(depth), target: None, body: None });
+                    }
+                    resolve_handler(stack, meta, construct, handler, depth);
+                    meta.handlers = meta.handlers.saturating_add(1);
+                    kept = kept.saturating_add(1);
                 }
-                let (kind, tag, depth) = match catch {
-                    Catch::One { tag, label } => (WasmHandlerKind::Catch, Some(*tag), *label),
-                    Catch::OneRef { tag, label } => (WasmHandlerKind::CatchRef, Some(*tag), *label),
-                    Catch::All { label } => (WasmHandlerKind::CatchAll, None, *label),
-                    Catch::AllRef { label } => (WasmHandlerKind::CatchAllRef, None, *label),
-                };
-                let handler = meta.constructs.get(construct).map(|entry| entry.handlers.len()).unwrap_or(0);
-                if let Some(entry) = meta.constructs.get_mut(construct) {
-                    entry.handlers.push(WasmHandler { kind, at: start, tag, depth: Some(depth), target: None, body: None });
-                }
-                resolve_handler(stack, meta, construct, handler, depth);
-                meta.handlers = meta.handlers.saturating_add(1);
-                kept = kept.saturating_add(1);
+                exhausted = kept < try_table.catches.len();
             }
-            let exhausted = kept < try_table.catches.len();
-            stack.push(Frame { kind: FrameKind::TryTable, start, construct: Some(construct), if_fix: None, pending: Vec::new() });
+            stack.push(Frame { kind: FrameKind::TryTable, start, construct, if_fix: None, pending: Vec::new() });
             if exhausted {
                 return Ok(Step::HandlersExhausted);
             }
@@ -573,7 +620,7 @@ fn control(
             insn.kind = Kind::Branch;
             let fix = Fix { insn: at, op: insn.ops.len(), flow: true };
             insn.ops.push(Op::Addr(UNRESOLVED));
-            open_construct(stack, meta, FrameKind::If, WasmConstructKind::If, start, Some(fix));
+            open_construct(stack, meta, FrameKind::If, WasmConstructKind::If, start, Some(fix), collect_meta);
         }
         Operator::Else => {
             let frame = stack.last_mut().filter(|f| f.kind == FrameKind::If).ok_or_else(|| format!("{} outside its block", insn.mnemonic))?;
@@ -604,16 +651,18 @@ fn control(
             insn.kind = Kind::Branch;
             let fix = Fix { insn: at, op: insn.ops.len(), flow: true };
             insn.ops.push(Op::Addr(UNRESOLVED));
-            let body = insn.end();
             if let Some(frame) = stack.last_mut() {
                 frame.pending.push(Pending::Insn(fix));
             }
-            if tables.handlers == 0 {
-                return Ok(Step::HandlersExhausted);
-            }
-            if let Some(entry) = construct.and_then(|index| meta.constructs.get_mut(index)) {
-                entry.handlers.push(WasmHandler { kind, at: start, tag, depth: None, target: None, body: Some(body) });
-                meta.handlers = meta.handlers.saturating_add(1);
+            if collect_meta {
+                if tables.handlers == 0 {
+                    return Ok(Step::HandlersExhausted);
+                }
+                let body = insn.end();
+                if let Some(entry) = construct.and_then(|index| meta.constructs.get_mut(index)) {
+                    entry.handlers.push(WasmHandler { kind, at: start, tag, depth: None, target: None, body: Some(body) });
+                    meta.handlers = meta.handlers.saturating_add(1);
+                }
             }
         }
         Operator::End => {
@@ -665,7 +714,9 @@ fn control(
         | Operator::BrOnCastDescEq { relative_depth, .. }
         | Operator::BrOnCastDescEqFail { relative_depth, .. } => branch(insn, at, *relative_depth, stack, Flow::Cond { target: UNRESOLVED })?,
         Operator::BrTable { targets } => {
-            meta.branch_tables.push(start);
+            if collect_meta {
+                meta.branch_tables.push(start);
+            }
             insn.flow = Flow::IndirectJump { slot: None };
             insn.kind = Kind::Branch;
             insn.ops.clear();
@@ -714,7 +765,9 @@ fn control(
                 }
                 None => Flow::IndirectCall { slot: None },
             };
-            meta.calls.push(RawCall::Direct { site: start, function_index: *function_index, tail: false });
+            if collect_meta {
+                meta.calls.push(RawCall::Direct { site: start, function_index: *function_index, tail: false });
+            }
         }
         Operator::ReturnCall { function_index } => {
             insn.kind = Kind::Branch;
@@ -725,27 +778,37 @@ fn control(
                 }
                 None => Flow::IndirectJump { slot: None },
             };
-            meta.calls.push(RawCall::Direct { site: start, function_index: *function_index, tail: true });
+            if collect_meta {
+                meta.calls.push(RawCall::Direct { site: start, function_index: *function_index, tail: true });
+            }
         }
         Operator::CallIndirect { .. } => {
             insn.kind = Kind::Call;
             insn.flow = Flow::IndirectCall { slot: None };
-            meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::CallIndirect });
+            if collect_meta {
+                meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::CallIndirect });
+            }
         }
         Operator::CallRef { .. } => {
             insn.kind = Kind::Call;
             insn.flow = Flow::IndirectCall { slot: None };
-            meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::CallRef });
+            if collect_meta {
+                meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::CallRef });
+            }
         }
         Operator::ReturnCallIndirect { .. } => {
             insn.kind = Kind::Branch;
             insn.flow = Flow::IndirectJump { slot: None };
-            meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::ReturnCallIndirect });
+            if collect_meta {
+                meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::ReturnCallIndirect });
+            }
         }
         Operator::ReturnCallRef { .. } => {
             insn.kind = Kind::Branch;
             insn.flow = Flow::IndirectJump { slot: None };
-            meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::ReturnCallRef });
+            if collect_meta {
+                meta.calls.push(RawCall::Indirect { site: start, kind: WasmIndirectCallKind::ReturnCallRef });
+            }
         }
         _ => {}
     }
@@ -1306,7 +1369,7 @@ pub(crate) mod tests {
         // Stop the body right after `br_if 1`, before the block it leaves is closed.
         let bodies = HashMap::new();
         let budget = Budget { insns: usize::MAX, targets: usize::MAX, handlers: usize::MAX };
-        let (code, _) = decode_function(&m, f.index, None, f.body_offset, 1 + 8, &bodies, &WasmLimits::default(), budget, &NoControl).unwrap();
+        let (code, _) = decode_function(&m, f.index, None, f.body_offset, 1 + 8, &bodies, &WasmLimits::default(), budget, &NoControl, false).unwrap();
         assert!(!code.complete);
         assert!(code.error.as_deref().is_some_and(|e| e.contains("still open")), "{:?}", code.error);
         assert_eq!(code.insns.len(), 4);
@@ -1556,6 +1619,13 @@ pub(crate) mod tests {
         assert_eq!(construct.handlers[0].kind, WasmHandlerKind::Delegate);
         assert_eq!(construct.handlers[0].depth, Some(0));
         assert_eq!(construct.handlers[0].target, Some(f.insns[3].addr));
+
+        // try; throw 0; catch 0 (cut off before the handler body is decoded)
+        let cut = plain_module(&[0x06, 0x40, 0x08, 0x00, 0x07, 0x00], true);
+        let analysis = analyzed(&cut, &WasmLimits::default());
+        let construct = analysis.function(0).unwrap().constructs.first().unwrap();
+        assert_eq!(construct.handlers.len(), 1);
+        assert_eq!((construct.handlers[0].kind, construct.handlers[0].tag, construct.handlers[0].body), (WasmHandlerKind::LegacyCatch, Some(0), None));
     }
 
     #[test]
@@ -1662,10 +1732,11 @@ pub(crate) mod tests {
         assert!(analysis.limitations.iter().any(|limit| limit.contains("left open")), "{:?}", analysis.limitations);
 
         let handler_limit = WasmLimits { max_handlers: 1, ..WasmLimits::default() };
-        let analysis = analyzed(&plain_module(&[0x03, 0x40, 0x1f, 0x40, 2, 0x02, 0x00, 0x02, 0x01, 0x01, 0x0b, 0x01, 0x0b, 0x0b], true), &handler_limit);
-        assert!(analysis.truncated);
-        assert!(analysis.code.function(0).unwrap().error.as_deref().is_some_and(|error| error.contains("exception handlers")));
-        assert_eq!(analysis.function(0).unwrap().constructs.iter().flat_map(|construct| &construct.handlers).count(), 1);
+        let handler_analysis =
+            analyzed(&plain_module(&[0x03, 0x40, 0x1f, 0x40, 2, 0x02, 0x00, 0x02, 0x01, 0x01, 0x0b, 0x01, 0x0b, 0x0b], true), &handler_limit);
+        assert!(handler_analysis.truncated);
+        assert!(handler_analysis.code.function(0).unwrap().error.as_deref().is_some_and(|error| error.contains("exception handlers")));
+        assert_eq!(handler_analysis.function(0).unwrap().constructs.iter().flat_map(|construct| &construct.handlers).count(), 1);
 
         let legacy = analyzed(&plain_module(&[0x06, 0x40, 0x08, 0x00, 0x07, 0x00, 0x01, 0x19, 0x01, 0x0b, 0x0b], true), &handler_limit);
         assert!(legacy.truncated);
@@ -1674,11 +1745,40 @@ pub(crate) mod tests {
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].kind, WasmHandlerKind::LegacyCatch);
 
+        let branch_graph = analysis.function(1).unwrap();
+        let branch = branch_graph.blocks.iter().find(|block| block.terminator == WasmTerminator::Branch).unwrap();
+        assert_eq!(branch.successors, [f.insns[4].addr], "an unresolved br_if keeps its fallthrough");
+        assert!(analysis.limitations.iter().any(|limit| limit.contains("unresolved indirect jump")), "{:?}", analysis.limitations);
+
         let table_cut = analyzed(&module(&[TABLE]), &WasmLimits { max_insns_per_function: 4, ..WasmLimits::default() });
         let table_graph = table_cut.function(1).unwrap();
         assert_eq!(table_graph.blocks.last().unwrap().terminator, WasmTerminator::Unknown);
         assert!(table_graph.blocks.last().unwrap().successors.is_empty());
         assert!(table_cut.limitations.iter().any(|limit| limit.contains("unresolved indirect jump")), "{:?}", table_cut.limitations);
+    }
+
+    #[test]
+    fn decode_module_keeps_the_listing_when_the_analysis_handler_cap_is_small() {
+        let data = plain_module(&[0x03, 0x40, 0x1f, 0x40, 2, 0x02, 0x00, 0x02, 0x01, 0x01, 0x0b, 0x01, 0x0b, 0x0b], true);
+        let limits = WasmLimits { max_handlers: 1, ..WasmLimits::default() };
+        let code = decode_module(&data, &limits, &NoControl).unwrap();
+        let function = code.function(0).unwrap();
+        assert!(!code.truncated && function.complete && function.error.is_none(), "{function:?}");
+        assert_eq!(function.insns.len(), 7);
+        let analysis = analyzed(&data, &limits);
+        assert!(analysis.truncated);
+        assert!(analysis.code.function(0).unwrap().error.as_deref().is_some_and(|error| error.contains("exception handlers")));
+        assert_eq!(analysis.function(0).unwrap().constructs.iter().flat_map(|construct| &construct.handlers).count(), 1);
+    }
+
+    #[test]
+    fn unresolved_unconditional_jumps_keep_no_fallthrough() {
+        let analysis = analyzed(&module(&[&[0x02, 0x40, 0x0c, 0x01, 0x01, 0x0b, 0x0b]]), &WasmLimits { max_insns_per_function: 3, ..WasmLimits::default() });
+        let graph = analysis.function(1).unwrap();
+        let jump = graph.blocks.first().unwrap();
+        assert_eq!(jump.terminator, WasmTerminator::Unknown);
+        assert!(jump.successors.is_empty());
+        assert!(analysis.limitations.iter().any(|limit| limit.contains("unresolved indirect jump")), "{:?}", analysis.limitations);
     }
 
     #[test]
@@ -1702,6 +1802,7 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(analyze_module(&module(&[BRANCHES]), &WasmLimits::default(), &Stop), Err(DisasmError::Cancelled));
+        assert_eq!(analyze_module(b"not wasm", &WasmLimits::default(), &Stop), Err(DisasmError::Cancelled));
     }
 
     #[test]

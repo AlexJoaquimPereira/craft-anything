@@ -1731,16 +1731,15 @@ mod tests {
                 for graph in &analysis.functions {
                     let Some(function) = analysis.code.function(graph.index) else { continue };
                     let starts: Vec<u64> = graph.blocks.iter().map(|block| block.start).collect();
-                    let mut covered = 0usize;
+                    let mut next_first = 0usize;
                     for block in &graph.blocks {
-                        assert!(
-                            block.first.checked_add(block.count).is_some_and(|end| end <= function.insns.len()),
-                            "block range outside the function: {block:?}"
-                        );
+                        assert_eq!(block.first, next_first, "blocks must be contiguous and ordered: {block:?}");
+                        let Some(end) = block.first.checked_add(block.count) else { break };
+                        assert!(end <= function.insns.len(), "block range outside the function: {block:?}");
                         assert!(block.successors.iter().all(|successor| starts.contains(successor)), "successor is not a block start: {block:?}");
-                        covered = covered.saturating_add(block.count);
+                        next_first = end;
                     }
-                    assert_eq!(covered, function.insns.len(), "every operator belongs to one block");
+                    assert_eq!(next_first, function.insns.len(), "every operator belongs to exactly one block");
                     for construct in &graph.constructs {
                         assert!(function.insns.iter().any(|insn| insn.addr == construct.start), "construct outside the function: {construct:?}");
                         for handler in &construct.handlers {
