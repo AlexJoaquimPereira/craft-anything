@@ -1,0 +1,5 @@
+The answer is ready.
+The answer ended with an error.
+{name}: the builder has a question for you.
+{name}: the work is done.
+{name}: the build stopped and needs you.

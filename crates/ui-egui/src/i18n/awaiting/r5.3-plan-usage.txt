@@ -1,0 +1,14 @@
+{agent} hasn't reported its plan's usage limits, so they can't be shown.
+Reported by {agent} {ago} ago.
+5-hour limit
+Weekly limit
+Weekly limit (Opus)
+Weekly limit (Sonnet)
+Extra usage
+Limit ({id})
+Used up
+{n}% used
+Near the limit
+Within the limit
+{used}, resets in {when}
+{used} before it reset
