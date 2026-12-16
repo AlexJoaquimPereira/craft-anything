@@ -372,7 +372,8 @@ fn decode_function(
             left: budget.targets.saturating_sub(code.table_targets),
             handlers: budget.handlers.saturating_sub(meta.handlers),
         };
-        match control(&op, &mut insn, &mut code.insns, start, &mut stack, bodies, tables, &mut meta, collect_meta) {
+        let context = ControlContext { insns: &mut code.insns, stack: &mut stack, bodies, tables, meta: &mut meta, collect_meta };
+        match control(&op, &mut insn, start, context) {
             Ok(Step::Next) => {}
             Ok(Step::FunctionEnd) => ended = true,
             Ok(Step::Targets { kept, cut: false }) => code.table_targets = code.table_targets.saturating_add(kept),
@@ -561,19 +562,19 @@ fn close(insns: &mut [Insn], meta: &mut FunctionMeta, stack: &mut Vec<Frame>, en
     Some(frame)
 }
 
-/// Fill in `insn`'s flow from a control operator, and keep the block stack.
-#[allow(clippy::too_many_arguments)]
-fn control(
-    op: &Operator<'_>,
-    insn: &mut Insn,
-    insns: &mut [Insn],
-    start: u64,
-    stack: &mut Vec<Frame>,
-    bodies: &HashMap<u32, u64>,
+/// Decoder state borrowed for one control operator.
+struct ControlContext<'a> {
+    insns: &'a mut [Insn],
+    stack: &'a mut Vec<Frame>,
+    bodies: &'a HashMap<u32, u64>,
     tables: Tables,
-    meta: &mut FunctionMeta,
+    meta: &'a mut FunctionMeta,
     collect_meta: bool,
-) -> Result<Step, String> {
+}
+
+/// Fill in `insn`'s flow from a control operator, and keep the block stack.
+fn control(op: &Operator<'_>, insn: &mut Insn, start: u64, context: ControlContext<'_>) -> Result<Step, String> {
+    let ControlContext { insns, stack, bodies, tables, meta, collect_meta } = context;
     let at = insns.len();
     match op {
         Operator::Block { .. } => open_construct(stack, meta, FrameKind::Block, WasmConstructKind::Block, start, None, collect_meta),
@@ -1618,6 +1619,7 @@ pub(crate) mod tests {
         assert_eq!(construct.handlers.len(), 1);
         assert_eq!(construct.handlers[0].kind, WasmHandlerKind::Delegate);
         assert_eq!(construct.handlers[0].depth, Some(0));
+        // The label is the function block; its destination is the final end, not a handler entry.
         assert_eq!(construct.handlers[0].target, Some(f.insns[3].addr));
 
         // try; throw 0; catch 0 (cut off before the handler body is decoded)
@@ -1718,6 +1720,23 @@ pub(crate) mod tests {
         let edge = unknown.call_graph.first().unwrap();
         assert_eq!(edge.target, WasmCallTarget::Unknown { index: 9 });
         assert!(unknown.limitations.iter().any(|limit| limit.contains("missing from the module listing")), "{:?}", unknown.limitations);
+    }
+
+    /// A module whose import listing is cut before the parser can read it all still sets
+    /// `truncated`, not only a limitation.
+    #[test]
+    fn a_cut_import_listing_marks_the_analysis_truncated() {
+        let mut data = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut data, 1, &[1, 0x60, 0, 0]);
+        // The import section declares two functions but ends after the first.
+        section(&mut data, 2, &[2, 3, b'e', b'n', b'v', 1, b'f', 0, 0]);
+        let report = craft_anything_formats::wasm::inspect(&data).unwrap();
+        assert!(!report.truncated && report.parse_error.is_some(), "{report:?}");
+        let analysis = analyzed(&data, &WasmLimits::default());
+        assert!(analysis.truncated);
+        assert!(!analysis.code.truncated, "truncation came from the import listing");
+        assert_eq!(analysis.imports.len(), 1);
+        assert!(analysis.limitations.iter().any(|limit| limit.contains("import listing is incomplete")), "{:?}", analysis.limitations);
     }
 
     #[test]

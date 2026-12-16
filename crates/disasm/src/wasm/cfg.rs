@@ -18,8 +18,8 @@ pub struct WasmAnalysis {
     /// Basic blocks and structured control constructs for each decoded function, aligned with
     /// [`WasmCode::functions`](super::WasmCode::functions).
     pub functions: Vec<WasmFunctionGraph>,
-    /// Function imports retained by a complete module listing, in function-index order; empty
-    /// with a limitation when the listing truncated them.
+    /// Function imports retained by the module listing, in function-index order. An omitted
+    /// import is disclosed by `limitations` and sets `truncated`.
     pub imports: Vec<WasmImportedFunction>,
     /// Direct `call` and `return_call` edges, including edges to imported functions.
     pub call_graph: Vec<WasmCallEdge>,
@@ -136,8 +136,12 @@ pub struct WasmHandler {
     pub tag: Option<u32>,
     /// Label depth named by a `try_table` catch or legacy `delegate`.
     pub depth: Option<u32>,
-    /// Resolved branch target of a `try_table` catch or legacy `delegate`, when its label is known.
-    /// Handler edges are recorded here, not as CFG block successors yet.
+    /// Resolved label destination for a `try_table` catch or legacy `delegate`, when known: the
+    /// branch target for a catch; for a delegate, the destination its label depth names (a loop's
+    /// start, or another block's or the function's final `end`). A delegated exception is not
+    /// caught there: it goes to the active catch handlers of the `try` that label names, or the
+    /// next matching enclosing `try` (or the caller) when that label isn't such a `try`. Handler
+    /// edges are not CFG successors yet.
     pub target: Option<u64>,
     /// First operator of a legacy `catch`/`catch_all` body (the operator after the handler
     /// marker), when decoded.
@@ -219,7 +223,7 @@ const LIMIT_HANDLER: &str = "an exception handler target could not be resolved t
 const LIMIT_OPEN: &str = "a structured control construct was left open when decoding stopped";
 const LIMIT_EXCEPTIONS: &str = "exception edges are recorded on constructs, not as CFG successors yet";
 const LIMIT_UNKNOWN_CALL: &str = "a direct call targets a function missing from the module listing";
-const LIMIT_IMPORTS: &str = "some function import names are unavailable because the module's import listing is incomplete";
+const LIMIT_IMPORTS: &str = "some import metadata is unavailable because the module's import listing is incomplete";
 const LIMIT_FALL_OFF: &str = "decoded code ends before a terminating operator";
 const LIMIT_INDIRECT_JUMP: &str = "an unresolved indirect jump has no decoded targets";
 
@@ -229,9 +233,10 @@ pub(super) fn build(data: &[u8], report: WasmReport, code: WasmCode, meta: Vec<F
         return Err(DisasmError::Cancelled);
     }
     let mut limitations = BTreeSet::new();
-    let (imports, imports_incomplete) = collect_imports(data, &report.imports, ctl)?;
+    let (imports, mut imports_incomplete) = collect_imports(data, &report.imports, ctl)?;
     let expected_imports = usize::try_from(report.imported_functions).ok();
-    if imports_incomplete || expected_imports != Some(imports.len()) {
+    imports_incomplete |= expected_imports != Some(imports.len());
+    if imports_incomplete {
         limitations.insert(LIMIT_IMPORTS.to_string());
     }
     let defined: HashMap<u32, u64> = report.functions.iter().map(|function| (function.index, function.body_offset)).collect();
@@ -270,7 +275,7 @@ pub(super) fn build(data: &[u8], report: WasmReport, code: WasmCode, meta: Vec<F
     if ctl.cancelled() {
         return Err(DisasmError::Cancelled);
     }
-    let truncated = code.truncated;
+    let truncated = code.truncated || imports_incomplete;
     Ok(WasmAnalysis { code, functions, imports, call_graph, indirect_calls, truncated, limitations: limitations.into_iter().collect() })
 }
 
