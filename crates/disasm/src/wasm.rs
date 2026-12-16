@@ -372,19 +372,15 @@ fn decode_function(
             left: budget.targets.saturating_sub(code.table_targets),
             handlers: budget.handlers.saturating_sub(meta.handlers),
         };
-        let context = ControlContext { insns: &mut code.insns, stack: &mut stack, bodies, tables, meta: &mut meta, collect_meta };
+        let context =
+            ControlContext { insns: &mut code.insns, stack: &mut stack, bodies, tables, meta: &mut meta, collect_meta, table_targets: &mut code.table_targets };
         match control(&op, &mut insn, start, context) {
             Ok(Step::Next) => {}
             Ok(Step::FunctionEnd) => ended = true,
-            Ok(Step::Targets { kept, cut: false }) => code.table_targets = code.table_targets.saturating_add(kept),
-            Ok(Step::Targets { kept, cut: true }) => {
-                code.table_targets = code.table_targets.saturating_add(kept);
-                code.truncated = true;
-            }
-            Ok(Step::TargetsExhausted { kept }) => {
-                // The module's target budget is spent: keep this table's share and stop, as the
-                // operator limits do.
-                code.table_targets = code.table_targets.saturating_add(kept);
+            Ok(Step::Targets { cut: false }) => {}
+            Ok(Step::Targets { cut: true }) => code.truncated = true,
+            Ok(Step::TargetsExhausted) => {
+                // The module's target budget is spent: stop, as the operator limits do.
                 code.truncated = true;
                 code.error = Some(format!("stopped after {} br_table targets across the module at {start:#x}", limits.max_total_targets));
                 code.insns.push(insn);
@@ -447,15 +443,12 @@ fn body_bytes(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
 enum Step {
     Next,
     FunctionEnd,
-    /// A `br_table` kept `kept` targets; `cut` when its own limit left some out.
+    /// A `br_table` kept its share; `cut` when its own limit left some out.
     Targets {
-        kept: usize,
         cut: bool,
     },
-    /// A `br_table` reached the module's target limit after keeping `kept` targets.
-    TargetsExhausted {
-        kept: usize,
-    },
+    /// A `br_table` reached the module's target limit.
+    TargetsExhausted,
     /// An exception-handler entry reached the module's handler limit.
     HandlersExhausted,
 }
@@ -570,11 +563,12 @@ struct ControlContext<'a> {
     tables: Tables,
     meta: &'a mut FunctionMeta,
     collect_meta: bool,
+    table_targets: &'a mut usize,
 }
 
 /// Fill in `insn`'s flow from a control operator, and keep the block stack.
 fn control(op: &Operator<'_>, insn: &mut Insn, start: u64, context: ControlContext<'_>) -> Result<Step, String> {
-    let ControlContext { insns, stack, bodies, tables, meta, collect_meta } = context;
+    let ControlContext { insns, stack, bodies, tables, meta, collect_meta, table_targets } = context;
     let at = insns.len();
     match op {
         Operator::Block { .. } => open_construct(stack, meta, FrameKind::Block, WasmConstructKind::Block, start, None, collect_meta),
@@ -741,6 +735,9 @@ fn control(op: &Operator<'_>, insn: &mut Insn, start: u64, context: ControlConte
             }
             insn.operands = table_text(&depths, total, cut);
             let kept = depths.len();
+            // Charge the table before resolving labels: a later invalid label stops the body
+            // while retaining the earlier resolved targets.
+            *table_targets = (*table_targets).saturating_add(kept);
             for depth in depths {
                 let fix = Fix { insn: at, op: insn.ops.len(), flow: false };
                 insn.ops.push(Op::Addr(UNRESOLVED));
@@ -748,9 +745,9 @@ fn control(op: &Operator<'_>, insn: &mut Insn, start: u64, context: ControlConte
             }
             // The module's budget, not this table's own limit, is what ran out.
             if cut && cap < tables.per_op {
-                return Ok(Step::TargetsExhausted { kept });
+                return Ok(Step::TargetsExhausted);
             }
-            return Ok(Step::Targets { kept, cut });
+            return Ok(Step::Targets { cut });
         }
         Operator::Return => {
             insn.flow = Flow::Return;
@@ -1438,6 +1435,23 @@ pub(crate) mod tests {
         let big = tables_body(300, 4000);
         let code = decoded(&[&big], &WasmLimits::default());
         assert!(code.truncated && code.total_targets == WasmLimits::default().max_total_targets, "{}", code.total_targets);
+    }
+
+    /// A table whose label resolution fails still charges its kept targets against the module
+    /// budget, and its resolved target is not analyzed outside that budget.
+    #[test]
+    fn a_failed_table_label_charges_targets_across_functions() {
+        // loop; br_table labels [0, 5] (default 0); end. Label 5 fails after label 0 resolves.
+        let damaged: &[u8] = &[0x03, 0x40, 0x0e, 0x02, 0x00, 0x05, 0x00, 0x0b];
+        let limits = WasmLimits { max_total_targets: 2, ..WasmLimits::default() };
+        let analysis = analyzed(&module(&[damaged, &[0x0b]]), &limits);
+        let first = analysis.code.function(1).unwrap();
+        assert_eq!(first.table_targets, 2);
+        assert!(first.error.as_deref().is_some_and(|error| error.contains("branch depth 5")), "{:?}", first.error);
+        assert_eq!(analysis.code.functions.len(), 1, "the module target budget stops the next function");
+        assert!(analysis.code.truncated && analysis.truncated);
+        let graph = analysis.function(1).unwrap();
+        assert!(graph.blocks.iter().any(|block| block.successors.contains(&first.insns[0].addr)), "{graph:?}");
     }
 
     #[test]
