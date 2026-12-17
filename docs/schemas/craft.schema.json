@@ -282,6 +282,12 @@
         "note": {
           "type": "string"
         },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
         "pages": {
           "type": "array",
           "default": [],

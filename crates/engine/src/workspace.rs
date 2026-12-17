@@ -207,18 +207,26 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
         Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ToolError::invalid(format!("its version ({v}) isn't a whole number")))?,
     };
     if found > MANIFEST_VERSION {
-        return serde_json::from_value(doc).map_err(|e| {
-            ToolError::unsupported(format!(
+        let read: Result<Manifest, _> = serde_json::from_value(doc);
+        return read
+            .map(|mut m| {
+                m.number_checks();
+                m
+            })
+            .map_err(|e| {
+                ToolError::unsupported(format!(
                 "This project was made by a newer Craft Anything (craft.json version {found}; this one reads up to {MANIFEST_VERSION}) and can't be read: {e}"
             ))
             .with_remediation("Update Craft Anything to open it.")
-        });
+            });
     }
     let reached = upgrade(&mut doc, found, 0, MANIFEST_STEPS).map_err(|e| ToolError::invalid(format!("it couldn't be brought up to date: {e}")))?;
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("version".into(), Value::from(reached));
     }
-    serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))
+    let mut manifest: Manifest = serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))?;
+    manifest.number_checks();
+    Ok(manifest)
 }
 
 /// The JSON Schema of `craft.json` as published in `docs/schemas/craft.schema.json`.
@@ -330,7 +338,14 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "CheckRecord")]
 pub struct CheckResult {
+    /// The round of checks it ran in (its screenshots are in `checks/round-N/`). A round runs
+    /// several checks, so this alone doesn't tell one result from another.
     pub round: u32,
+    /// Its place among all of the build's checks, from 1: its position in [`Manifest::checks`],
+    /// which only grows, so the numbers carry on across runs. The feed titles each card by it.
+    /// 0 until it is recorded there (see [`Manifest::number_checks`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub number: u32,
     /// Which check ran: [`CheckResult::BUILD`], [`CheckResult::WEB_VISUAL`], or another check's id.
     pub check: String,
     /// The build works: it built, or it was served and compared.
@@ -399,6 +414,7 @@ impl CheckResult {
     pub fn new(check: &str, round: u32, passed: bool, note: impl Into<String>) -> CheckResult {
         CheckResult {
             round,
+            number: 0,
             check: check.into(),
             passed,
             skipped: false,
@@ -422,6 +438,12 @@ impl CheckResult {
             && self.similarity.is_none_or(|s| s >= self.good_enough.unwrap_or(good_enough))
     }
 
+    /// The number its card is titled by ("Check 3"): its place among the build's checks, or its
+    /// round for a result that was never recorded in a manifest.
+    pub fn shown_number(&self) -> u32 {
+        if self.number == 0 { self.round } else { self.number }
+    }
+
     /// The claims that don't hold yet.
     pub fn failed_claims(&self) -> impl Iterator<Item = &Claim> {
         self.claims.iter().filter(|c| !c.passed)
@@ -433,6 +455,8 @@ impl CheckResult {
 #[derive(Deserialize, JsonSchema)]
 struct CheckRecord {
     round: u32,
+    #[serde(default)]
+    number: u32,
     #[serde(default)]
     check: Option<String>,
     #[serde(default)]
@@ -460,6 +484,7 @@ impl From<CheckRecord> for CheckResult {
         let compared = r.similarity.is_some();
         CheckResult {
             round: r.round,
+            number: r.number,
             check: r.check.unwrap_or_else(|| (if compared { CheckResult::WEB_VISUAL } else { CheckResult::BUILD }).into()),
             passed: r.passed.unwrap_or(compared || r.note.starts_with("Build succeeded")),
             skipped: r.skipped,
@@ -601,6 +626,15 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Manifest {
+    /// Number every check by its place in [`Manifest::checks`], from 1. The list only grows, so
+    /// a check keeps its number, and a later run's checks carry on from the last one; a record
+    /// saved before checks were numbered (or by a build that drops the field) is numbered here.
+    pub fn number_checks(&mut self) {
+        for (i, c) in self.checks.iter_mut().enumerate() {
+            c.number = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+        }
+    }
+
     /// The person's own project: their files are the app, edited in place, with nothing to recreate.
     pub fn own_project(&self) -> bool {
         self.app_in_root && self.target == TargetRef::None

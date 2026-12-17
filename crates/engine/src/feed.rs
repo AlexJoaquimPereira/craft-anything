@@ -385,6 +385,7 @@ pub fn load_for_write(ws: &Workspace) -> LoadedFeed {
             *streaming = false;
         }
     }
+    number_saved_checks(&mut feed, &ws.manifest.checks);
     let shown: HashSet<String> = feed.iter().filter_map(|i| if let FeedItem::Ask { request, .. } = i { Some(request.id.clone()) } else { None }).collect();
     feed.extend(Inbox::new(ws.inbox_dir()).pending().into_iter().filter(|r| !shown.contains(&r.id)).map(|request| FeedItem::Ask {
         request,
@@ -392,6 +393,19 @@ pub fn load_for_write(ws: &Workspace) -> LoadedFeed {
         submission: None,
     }));
     LoadedFeed { items: feed, not_loaded: None, damaged }
+}
+
+/// Check cards saved before checks were numbered take their number from the manifest's record of
+/// the same check (same round, check and time), so two checks of one round get their own titles.
+fn number_saved_checks(feed: &mut [FeedItem], recorded: &[CheckResult]) {
+    for item in feed {
+        if let FeedItem::Check(c) = item
+            && c.number == 0
+            && let Some(r) = recorded.iter().find(|r| r.round == c.round && r.check == c.check && r.at_ms == c.at_ms)
+        {
+            c.number = r.number;
+        }
+    }
 }
 
 /// A feed rebuilt from what a project saved: the request, the checks, the agent's last words,
@@ -991,6 +1005,24 @@ mod tests {
         assert!(matches!(&f[0], FeedItem::User(r) if r.text() == "Clone it"));
         assert!(matches!(f.last(), Some(FeedItem::Ask { answer: None, .. })), "pending questions come back");
         assert_eq!(f.len(), 4);
+    }
+
+    /// #2814: a project saved before checks were numbered (two checks of round 1, both without a
+    /// number in craft.json and feed.json) opens with each card numbered by its place.
+    #[test]
+    fn checks_saved_before_they_were_numbered_get_their_places() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "x", "Clone it", TargetRef::None).unwrap();
+        let round = [CheckResult::new(CheckResult::BUILD, 1, true, "Build succeeded."), CheckResult::new("mechanics", 1, true, "All there.")];
+        ws.manifest.checks.extend(round.iter().cloned());
+        ws.save().unwrap();
+        assert!(!std::fs::read_to_string(ws.root.join(crate::workspace::MANIFEST)).unwrap().contains("\"number\""), "saved as an older build would");
+        save(&ws.root, &round.iter().cloned().map(FeedItem::Check).collect::<Vec<_>>()).unwrap();
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert_eq!(ws.manifest.checks.iter().map(|c| c.number).collect::<Vec<_>>(), [1, 2]);
+        let numbers = |feed: &[FeedItem]| feed.iter().filter_map(|i| if let FeedItem::Check(c) = i { Some(c.number) } else { None }).collect::<Vec<_>>();
+        assert_eq!(numbers(&load(&ws)), [1, 2], "the saved feed's cards");
+        assert_eq!(numbers(&history(&ws)), [1, 2], "a feed rebuilt from craft.json");
     }
 
     #[test]

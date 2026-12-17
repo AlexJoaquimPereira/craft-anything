@@ -180,6 +180,9 @@ no reply {n} s
 {backend}: HTTP 429. Craft Anything will send the request again.
 {backend}: Craft Anything will send the request again.
 {backend}: new HTTP 429 refusal of the request sent at {time}
+Resize the list
+Resize the side panel
+Resize the console
 Waiting for your answer: {what}
 Automatic (recommended)
 Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.
@@ -214,3 +217,6 @@ Get it
 Later
 Check quietly
 When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.
+Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.
+LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.
+Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.

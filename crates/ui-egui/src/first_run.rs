@@ -269,14 +269,8 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                     changed |= crate::settings_ui::number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
                 },
             );
-            if let Some(name) = builder.as_ref().filter(|c| !craft_anything_ai::cli_agents::grants::shell_limit(c).by_us()).map(|c| &c.name) {
-                limit_note(
-                    ui,
-                    crate::i18n::trf(
-                        "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
-                        &[("builder", name)],
-                    ),
-                );
+            if let Some(note) = builder.as_ref().and_then(crate::project::command_limit_note) {
+                limit_note(ui, note);
             }
             let billing = builder.as_ref().map(craft_anything_ai::billing_of);
             match builder.as_ref() {
