@@ -364,6 +364,30 @@ impl Refused {
             Refused::Io(..) => "io",
         }
     }
+
+    /// The same refusal with its path shown under `named`, the folder as the person gave it,
+    /// instead of under `root`, its real path (`\\?\C:\…` on Windows).
+    pub fn shown_under(self, root: &Path, named: &Path) -> Self {
+        let show = |at: PathBuf| at.strip_prefix(root).map(|rest| named.join(rest)).unwrap_or(at);
+        match self {
+            Refused::UnsafeName(name) => Refused::UnsafeName(name),
+            Refused::Link(at) => Refused::Link(show(at)),
+            Refused::NotAFolder(at) => Refused::NotAFolder(show(at)),
+            Refused::Outside(at) => Refused::Outside(show(at)),
+            Refused::Exists(at) => Refused::Exists(show(at)),
+            Refused::Io(at, e) => Refused::Io(show(at), e),
+        }
+    }
+}
+
+/// Why a new file couldn't be made at `path` although the system says something is there, from what
+/// a second look (`seen`) found. A look that fails is a failure to read, not a file that's there.
+fn in_the_way(path: PathBuf, seen: std::io::Result<std::fs::Metadata>) -> Refused {
+    match seen {
+        Ok(m) if m.file_type().is_symlink() => Refused::Link(path),
+        Ok(_) => Refused::Exists(path),
+        Err(e) => Refused::Io(path, e),
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -456,10 +480,10 @@ pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, 
     }
     match options.open(&path) {
         Ok(f) => Ok((f, path)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => Err(Refused::Link(path)),
-            _ => Err(Refused::Exists(path)),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let seen = std::fs::symlink_metadata(&path);
+            Err(in_the_way(path, seen))
+        }
         Err(e) => Err(Refused::Io(path, e)),
     }
 }
@@ -481,6 +505,27 @@ mod tests {
         for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[], &["a", "b\\c"]] {
             assert!(matches!(create_new_within(&root, bad), Err(Refused::UnsafeName(_))), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_file_gone_on_the_second_look_is_an_io_refusal_not_a_file_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let refused = in_the_way(path.clone(), std::fs::symlink_metadata(&path));
+        assert!(matches!(&refused, Refused::Io(at, e) if *at == path && e.kind() == std::io::ErrorKind::NotFound), "{refused:?}");
+        assert_eq!(refused.kind(), "io");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(matches!(in_the_way(path.clone(), std::fs::symlink_metadata(&path)), Refused::Exists(_)));
+    }
+
+    #[test]
+    fn a_refusal_shows_the_folder_as_it_was_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("out");
+        let root = real_folder(&named).unwrap();
+        std::fs::write(named.join("a"), b"x").unwrap();
+        let refused = create_new_within(&root, &["a", "b"]).unwrap_err().shown_under(&root, &named);
+        assert!(matches!(&refused, Refused::NotAFolder(at) if *at == named.join("a")), "{refused:?}");
     }
 
     #[cfg(unix)]

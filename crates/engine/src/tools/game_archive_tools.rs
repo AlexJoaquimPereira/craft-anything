@@ -1521,13 +1521,14 @@ fn encrypted_index(pak: &Pak) -> ToolError {
 fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
     let zlib = readable(e)?;
     let target = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|err| ToolError::io(out.display(), err))?;
-    fill(pak, e, zlib, target, out, cancel)
+    fill(pak, e, zlib, target, out, out, cancel)
 }
 
-/// Write `e` into `target`, the new, empty file at `out`; a failed copy removes it.
-fn fill(pak: &mut Pak, e: &Entry, zlib: bool, target: std::fs::File, out: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
+/// Write `e` into `target`, the new, empty file at `out`; a failed copy removes it. Errors name the
+/// file as `named`, the way the person gave its folder.
+fn fill(pak: &mut Pak, e: &Entry, zlib: bool, target: std::fs::File, out: &Path, named: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
     let mut sink = Sink { file: target, hash: Default::default(), written: 0 };
-    if let Err(err) = copy_entry(pak, e, zlib, &mut sink, out, cancel) {
+    if let Err(err) = copy_entry(pak, e, zlib, &mut sink, named, cancel) {
         drop(sink);
         let _ = std::fs::remove_file(out);
         return Err(err);
@@ -1554,6 +1555,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         return Err(ToolError::new(ErrorCode::NotFound, format!("There are no files under {prefix} in {}.", pak.name))
             .with_remediation("game_pak_list shows the paths inside; its filter narrows them."));
     }
+    // `root` is for the checks and the writing; what's reported is the folder as it was named.
     // Resolved once: links under it are refused, so a hostile pak and a planted link can't write elsewhere (#3031).
     let root = real_folder(&named)?;
     let limit = p.limit.clamp(1, MAX_FOLDER_FILES);
@@ -1586,14 +1588,15 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
                 continue;
             }
             Err(why) => {
-                refuse(&mut refused, &mut reasons, why.kind(), format!("{file}: {why}"));
+                refuse(&mut refused, &mut reasons, why.kind(), format!("{file}: {}", why.shown_under(&root, &named)));
                 continue;
             }
         };
         if taken % 100 == 0 {
             ctx.report(Some(looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
         }
-        match fill(&mut pak, e, zlib, target, &out, &cancel) {
+        let shown_as = parts.iter().fold(named.clone(), |at, part| at.join(part));
+        match fill(&mut pak, e, zlib, target, &out, &shown_as, &cancel) {
             Ok((size, _)) => {
                 taken += 1;
                 bytes += size;
@@ -1607,11 +1610,11 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
     let summary = format!(
         "Took {taken} files ({bytes} bytes) under {prefix} out of {} into {}; {there} were already there and {} couldn't be taken out.{more}",
         pak.name,
-        root.display(),
+        named.display(),
         refused.len()
     );
     let result = json!({
-        "folder": prefix, "output": root.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
+        "folder": prefix, "output": named.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
         "already_there": there, "refused": refused.len(), "refused_by_reason": reasons, "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
     });
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
@@ -1619,7 +1622,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         .summary(summary)
         .confidence(Confidence::Observed)
         .coverage(Coverage::page(looked as u64, under.len() as u64, 0))
-        .location(Location::new("path", root.display().to_string()));
+        .location(Location::new("path", named.display().to_string()));
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -2481,7 +2484,7 @@ mod tests {
         let r = &v["result"];
         assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["link"].as_u64()), (Some(1), Some(1)), "{v}");
         assert_eq!(std::fs::read(real.path().join("Maps").join("Level.umap")).unwrap(), b"level bytes");
-        assert_eq!(r["output"].as_str(), std::fs::canonicalize(real.path()).unwrap().to_str());
+        assert_eq!(r["output"].as_str(), out.to_str(), "the folder as it was named");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -2497,5 +2500,9 @@ mod tests {
         let r = &v["result"];
         assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["not_a_folder"].as_u64()), (Some(0), Some(2)), "{v}");
         assert_eq!(std::fs::read(out.join("Content")).unwrap(), b"a file");
+        // The folder is reported as it was named, not as `\\?\C:\…`.
+        assert_eq!(r["output"].as_str(), out.to_str());
+        let example = r["refused_examples"][0].as_str().unwrap();
+        assert!(example.contains(&out.join("Content").display().to_string()) && !example.contains(r"\\?\"), "{example}");
     }
 }
