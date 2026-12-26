@@ -556,6 +556,11 @@ pub trait Conversation: Send {
     fn session_id(&self) -> Option<String> {
         None
     }
+    /// This conversation is saved where a later one can continue it: an agent's session, or our
+    /// own loop's transcript once the model has answered.
+    fn can_be_continued(&self) -> bool {
+        self.session_id().is_some()
+    }
     /// The saved session the last message was to continue isn't on this computer (the project
     /// was started on another one, or in another folder): that message did nothing, and the next
     /// one starts a new session, which knows nothing of the old.
@@ -1490,22 +1495,15 @@ impl AiHub {
     /// A builder conversation on an API backend: our agent loop with the Build toolset (files and
     /// commands in the project) enabled from the start, and room for a long build. In Deep mode
     /// every toolset is enabled, so it can look inside the original with all of them.
-    /// `transcript`: where the conversation is kept, and resumed from when it's there in this
-    /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102). `notes`: the build's notes folder, read between tool steps. `spend_gate`:
-    /// the build's hold on its spending limit, for a builder billed to an API key (R5.3).
-    pub fn start_builder(
-        &self,
-        entry: &BackendEntry,
-        beginner: bool,
-        transcript: Option<PathBuf>,
-        deep: bool,
-        notes: Option<PathBuf>,
-        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
-    ) -> Result<ApiConversation, ToolError> {
+    /// `cfg.transcript`: where the conversation is kept, and resumed from when it's there in this
+    /// mode (unless `cfg.fresh`). `cfg.deep` is the run's mode, given by the caller: a tool that
+    /// starts a build holds the session (#1102). `cfg.notes`: the build's notes folder, read
+    /// between tool steps. `cfg.spend_gate`: the build's hold on its spending limit, for a builder
+    /// billed to an API key (R5.3).
+    pub fn start_builder(&self, entry: &BackendEntry, cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, spend_gate, ..LoopConfig::default() })
+        let toolsets = if cfg.deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
+        self.start_loop(entry, &toolsets, LoopConfig { lean_for_local: true, ..cfg })
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,

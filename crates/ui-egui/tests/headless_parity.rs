@@ -184,6 +184,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("clear_lists", "part of opening a file or picking a target: the workbench lists are read again"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),
+    ("fresh_conversation_asked", "shows the rebuild_conversation_restart result on the open project's page"),
     ("run_tool_with", "dispatches run_tool with the caller's investigation-detachment choice"),
     ("act_detached", "dispatches a button's registered tool after detaching its investigation"),
     ("act_with", "shared worker dispatch for act and act_detached"),

@@ -98,7 +98,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 11;
+pub const MANIFEST_VERSION: u32 = 12;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -113,6 +113,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v8_to_v9,
     manifest_v9_to_v10,
     manifest_v10_to_v11,
+    manifest_v11_to_v12,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -204,6 +205,20 @@ fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
 /// drop the person's stage when it saves, opens such a project read-only instead.
 fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 12 adds the person's request for a new builder conversation (`fresh_conversation`, none
+/// by default) and the mode the last reply was written in (`last_reply_deep`, #2436). A reply from
+/// before the field may tell what a Deep run read inside the original, so it counts as Deep. A
+/// mode an early build of this change already wrote is kept. The number is new so an older build,
+/// which would drop the request when it saves, opens such a project read-only instead.
+fn manifest_v11_to_v12(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
+    let has_reply = obj.get("last_reply").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    if has_reply && !obj.contains_key("last_reply_deep") {
+        obj.insert("last_reply_deep".into(), Value::Bool(true));
+    }
+    Ok(())
 }
 
 /// Read a `craft.json` document of any version this build understands. A newer manifest is read
@@ -616,6 +631,10 @@ pub struct Manifest {
     /// The agent's last plain-words summary, shown when the project is reopened.
     #[serde(default)]
     pub last_reply: String,
+    /// The mode `last_reply` was written in (`true`: Deep); none: not recorded, so it counts as
+    /// Deep. Read the reply for a builder through [`Manifest::last_reply_for_mode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_deep: Option<bool>,
     /// What generated pictures and 3D models may cost before the person is asked (US dollars).
     #[serde(default = "default_asset_budget")]
     pub asset_budget_usd: f64,
@@ -674,6 +693,12 @@ pub struct Manifest {
     /// saves, which costs at most one more reminder, so the format version stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decompiled: bool,
+    /// The person asked for the builder's next turn to start a new conversation instead of
+    /// continuing the saved one (#2436): a long conversation is sent again on every turn, so it
+    /// grows costly. The next build sends the brief and what the project kept, and clears this
+    /// once that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_conversation: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -718,6 +743,7 @@ impl Manifest {
             capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
+            last_reply_deep: None,
             asset_budget_usd: ASSET_BUDGET_USD,
             build_budget_usd: None,
             command_limit_minutes: None,
@@ -731,6 +757,7 @@ impl Manifest {
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            fresh_conversation: false,
         }
     }
 
@@ -744,6 +771,12 @@ impl Manifest {
     /// Deep: resuming it in Clean room could carry what it read there.
     pub fn agent_session_for_mode(&self, agent: &str, deep: bool) -> Option<&str> {
         self.agent_session_for(agent).filter(|_| self.agent_session_deep.unwrap_or(true) == deep)
+    }
+
+    /// The agent's last summary, for a builder in this mode: a Deep one may tell what was read
+    /// inside the original, so Clean room gets none of it.
+    pub fn last_reply_for_mode(&self, deep: bool) -> &str {
+        if deep || self.last_reply_deep == Some(false) { &self.last_reply } else { "" }
     }
 
     /// The spending limit on builds billed to an API key; none: no limit. A stored amount that
@@ -766,6 +799,7 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.website_language.clone_from(&other.website_language);
+        self.fresh_conversation = other.fresh_conversation;
         self.build_stage = other.build_stage;
     }
 }
@@ -1486,6 +1520,7 @@ impl Workspace {
         copy.manifest.toolchain.clone_from(&m.toolchain);
         copy.manifest.checks.clone_from(&m.checks);
         copy.manifest.last_reply.clone_from(&m.last_reply);
+        copy.manifest.last_reply_deep = m.last_reply_deep;
         // Ready stays ready; anything else can carry on (with a new conversation).
         copy.manifest.status = if m.status == Status::Ready { Status::Ready } else { Status::Stopped };
         copy.save()?;
@@ -1641,6 +1676,27 @@ impl Workspace {
         }
         f(&mut self.manifest);
         self.write_manifest_locked(&self.manifest)
+    }
+
+    /// Have the builder's next turn start a new conversation instead of continuing the saved one
+    /// (#2436): the next build sends the brief, then what the project kept of the earlier
+    /// conversation, so it carries on from app/. Asking deletes nothing: the saved session, or an API
+    /// builder's transcript, stays until the new conversation is under way and replaces it. Saved as the person's (see [`Workspace::set_person`]), and said in
+    /// the project's feed, once however often it's asked. Whoever calls this makes sure no build of
+    /// the project is running: a running turn keeps the conversation it has, and only a build
+    /// started later reads this.
+    pub fn start_fresh_conversation(&mut self) -> Result<(), ToolError> {
+        let mut asked_before = false;
+        self.set_person(|m| asked_before = std::mem::replace(&mut m.fresh_conversation, true))?;
+        if asked_before {
+            return Ok(());
+        }
+        let note = crate::feed::FeedItem::Step { step: Step::Build, text: FRESH_CONVERSATION_NOTE.into() };
+        // The request is saved; a feed that can't take the line doesn't undo it.
+        if let Err(e) = crate::feed::append(self, note) {
+            log::warn!("Couldn't note the new builder conversation in {}: {}", self.root.display(), e.message);
+        }
+        Ok(())
     }
 
     /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
@@ -1838,6 +1894,9 @@ impl Workspace {
         v
     }
 }
+
+/// What the feed says once the person asked for a new builder conversation.
+pub const FRESH_CONVERSATION_NOTE: &str = "The builder's next turn starts a new conversation. It gets the brief and what the project kept of the earlier one, then carries on from what's in the project.";
 
 /// The coding agent's session, copied into the project ([`Workspace::agent_session_path`]).
 pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
@@ -3072,6 +3131,28 @@ mod tests {
         assert!(u.priced);
     }
 
+    /// #2436: asking for a new builder conversation is the person's: a run's save from an older
+    /// copy keeps it, and the feed says the next turn starts fresh.
+    #[test]
+    fn a_new_builder_conversation_is_the_persons_and_noted_in_the_feed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut feed = crate::feed::load_for_write(&ws);
+        feed.push(crate::feed::FeedItem::Agent { text: "Built it.".into(), streaming: false });
+        crate::feed::save(&ws.root, &mut feed).unwrap();
+        let run = ws.clone();
+        ws.start_fresh_conversation().unwrap();
+        run.save().unwrap();
+        assert!(Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "a stale save keeps it");
+        let feed = crate::feed::load(&ws);
+        assert!(matches!(feed.last(), Some(crate::feed::FeedItem::Step { step: Step::Build, text }) if text == FRESH_CONVERSATION_NOTE), "{feed:?}");
+        let text = std::fs::read_to_string(ws.root.join(MANIFEST)).unwrap();
+        assert!(text.contains("\"fresh_conversation\": true"), "{text}");
+        ws.set_person(|m| m.fresh_conversation = false).unwrap();
+        let text = std::fs::read_to_string(ws.root.join(MANIFEST)).unwrap();
+        assert!(!text.contains("fresh_conversation"), "not written when off: {text}");
+    }
+
     /// A usage save waits for the project's usage lock, so a writer in another process can't land
     /// between its read and its replacement.
     #[test]
@@ -3757,6 +3838,29 @@ mod tests {
         ws.save().unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
         assert_eq!(saved["capture_deep"], false);
+    }
+
+    /// #2436: version 11 predates the last reply's mode, so a reply it left counts as Deep and
+    /// Clean room isn't told it; a recorded mode, and a request an early build saved, are kept. A
+    /// copy of the project keeps the reply's mode with the reply.
+    #[test]
+    fn a_version_11_last_reply_is_migrated_as_deep() {
+        let v11 = MANIFEST_V0.replacen('{', r#"{ "version": 11,"#, 1);
+        let m = read_manifest(v11.as_bytes()).unwrap();
+        assert_eq!((m.version, m.last_reply_deep, m.fresh_conversation), (MANIFEST_VERSION, Some(true), false));
+        assert_eq!((m.last_reply_for_mode(true), m.last_reply_for_mode(false)), ("Done.", ""));
+        let recorded = v11.replace(r#""last_reply": "Done.""#, r#""last_reply": "Done.", "last_reply_deep": false, "fresh_conversation": true"#);
+        let m = read_manifest(recorded.as_bytes()).unwrap();
+        assert_eq!((m.last_reply_deep, m.fresh_conversation, m.last_reply_for_mode(false)), (Some(false), true, "Done."));
+        let none = v11.replace(r#""last_reply": "Done.""#, r#""last_reply": """#);
+        assert_eq!(read_manifest(none.as_bytes()).unwrap().last_reply_deep, None, "no reply, no mode");
+
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        ws.manifest.last_reply = "Done.".into();
+        ws.manifest.last_reply_deep = Some(true);
+        ws.save().unwrap();
+        assert_eq!(ws.duplicate("Copy").unwrap().manifest.last_reply_deep, Some(true));
     }
 
     /// Read a literal `craft.json` sample, check both modes and the saved document.
