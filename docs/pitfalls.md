@@ -1320,6 +1320,8 @@ filter answers by its own mode.
 
 **A command read as Bash and run by cmd.** Auto mode's read exception (#2484) parsed a command's quotes as Bash does, but `build_command_run` asked under the name `Bash` and ran the command with `cmd /C` on Windows, and ACP agents' commands were asked about as `Bash` whatever shell ran them. cmd.exe takes `'` as text, so `cat 'x & del ..\craft.json & rem '`, one quoted word to the parser, deleted the manifest (found in review of #2535). A command is judged in the shell that runs it: ask under the name of that shell (`CommandShell`), treat a shell you don't know as cmd, and test the cmd path on Linux through the typed value, not `cfg(windows)`.
 
+**A shell command passed to cmd as an ordinary argument.** Rust escapes a `"` in it as `\"`, which cmd doesn't understand: a quoted relative path meant one at the root of the drive, so `rmdir "x"` in a project removed `C:\x` and reported success (#3359). Run a command line with `Process::shell`, which hands it over as written, and test it with quotes on Windows.
+
 **Text handed on without the mode it was written in.** Clean room never resumed a Deep session, but a
 new conversation was given the project's copy of that session and its last reply as text, and neither
 recorded its mode. The rule covers the words, not only the session id: whatever one run hands to the

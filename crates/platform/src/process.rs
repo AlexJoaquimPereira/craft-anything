@@ -88,6 +88,9 @@ pub struct Process {
     remediation: Option<String>,
     hands_off: bool,
     behind: bool,
+    /// The arguments go on the command line as they are, without Rust's quoting.
+    #[cfg(windows)]
+    verbatim: bool,
 }
 
 impl std::fmt::Debug for Process {
@@ -161,7 +164,23 @@ impl Process {
             remediation: None,
             hands_off: false,
             behind: false,
+            #[cfg(windows)]
+            verbatim: false,
         }
+    }
+
+    /// `command` in this system's shell (`cmd` on Windows, `sh` elsewhere), read by the shell as
+    /// written. Rust would pass a `"` in it as `\"`, which cmd takes for a path at the drive's root
+    /// (#3359); `/S` makes cmd drop only the outer quotes added here.
+    pub fn shell(command: &str) -> Self {
+        #[cfg(windows)]
+        {
+            let mut process = Process::new("cmd").args(["/S", "/C", &format!("\"{command}\"")]);
+            process.verbatim = true;
+            process
+        }
+        #[cfg(not(windows))]
+        Process::new("sh").args(["-c", command])
     }
 
     pub fn arg(mut self, a: impl AsRef<OsStr>) -> Self {
@@ -328,7 +347,17 @@ impl Process {
         let budget = if self.behind { self.wall.saturating_sub(warmup.elapsed()) } else { self.wall };
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
-            cmd.args(&lead).args(&self.args);
+            cmd.args(&lead);
+            #[cfg(windows)]
+            if self.verbatim {
+                for a in &self.args {
+                    std::os::windows::process::CommandExt::raw_arg(cmd, a);
+                }
+            } else {
+                cmd.args(&self.args);
+            }
+            #[cfg(not(windows))]
+            cmd.args(&self.args);
             if self.env_clear {
                 cmd.env_clear();
             } else {

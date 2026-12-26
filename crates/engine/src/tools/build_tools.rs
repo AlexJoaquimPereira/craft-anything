@@ -553,8 +553,6 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let inner = app.join("app");
     let had_inner = inner.is_dir();
-    // The same value the approval was asked under: Unknown never comes from here.
-    let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     // Read again: the person may have lowered the project's limit while the command waited for
     // approval. A project that can't be read now doesn't run it.
@@ -562,8 +560,8 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let ceiling = ctx.session.settings.build.command_limit_for(&now.manifest);
     let limit = command_limit(p.timeout_secs, ceiling);
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(program)
-        .args([flag, p.command.as_str()])
+    // The shell the approval was asked under (`CommandShell::for_build_commands`).
+    let out = Process::shell(&p.command)
         .cwd(&app)
         .timeout(limit)
         .stdout_cap(4 * 1024 * 1024)
@@ -916,6 +914,25 @@ mod tests {
         assert!(link_dir(&ws.app_dir().join("src"), &ws.app_dir().join("alias")));
         call(&e, "build_file_write", json!({"path": "app/alias/lib.rs", "content": "x"})).unwrap();
         assert!(ws.app_dir().join("src/lib.rs").is_file());
+    }
+
+    /// #3359: on Windows a quoted relative path was read from the drive's root, not app/. Reads only,
+    /// so a failure touches nothing outside the project.
+    #[test]
+    fn quotes_in_a_command_reach_the_shell_as_written() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("two words.txt"), "from app").unwrap();
+        // The second starts and ends with a quote, the case cmd strips quotes from by itself.
+        let commands = if cfg!(windows) {
+            [r#"type "two words.txt""#, r#""cmd" /c type "two words.txt""#]
+        } else {
+            [r#"cat "two words.txt""#, r#""cat" "two words.txt""#]
+        };
+        for command in commands {
+            let r = call(&e, "build_command_run", json!({"command": command})).unwrap();
+            assert_eq!((r["succeeded"].as_bool(), r["stdout"].as_str().map(str::trim)), (Some(true), Some("from app")), "{r}");
+        }
     }
 
     /// #280: a line longer than a page left reading stuck at it, with nothing shown.
