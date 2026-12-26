@@ -2098,11 +2098,12 @@ impl CraftApp {
         }
     }
 
+    /// Remember `tool` as allowed for the open project without blocking the UI.
     fn allow_for_project(&mut self, tool: String) {
         let engine = self.engine.clone();
         self.jobs.spawn("Remember permission", false, move |_| {
             let mut s = engine.session();
-            if let Some(p) = s.project.as_mut() {
+            if let Some(p) = s.project_mut() {
                 if !p.meta.allowed_tools.contains(&tool) {
                     p.meta.allowed_tools.push(tool);
                 }

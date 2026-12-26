@@ -1594,13 +1594,15 @@ Owner: open · Status: in progress
       evidence and parsed investigation state only when the complete file-byte digest matches.
       Changed records still pass their integrity checks; local replacements and project switches
       invalidate reuse, and unchanged evidence still consumes the count/byte budgets. Mid-turn
-      findings stay visible. File scans, reads and byte hashing still run under the caller's
-      session lock; repeated JSON decoding, canonical hashing and payload replacement do not.
+      findings stay visible. Repeated JSON decoding, canonical hashing and payload replacement
+      do not run for unchanged records; file scans, reads and hashing moved out of the lock
+      after the review of #2211 (the item below).
       — claimed: Afloat16, branch refactor/r2.2-incremental-investigation-refresh
-- [ ] The refresh above still scans, reads and hashes every investigation and evidence file while
-      the caller holds the session lock, so a large project on a slow or network drive holds up
-      every other tool for that long (review of #2211). Read and hash outside the lock, then take
-      it only to swap in what changed
+- [x] Read current investigation and evidence records outside the caller's session lock in the
+      normal path, taking the lock only to snapshot reuse state and swap in what changed; a
+      prepared refresh is refused when the session or project metadata changes meanwhile (review
+      of #2211). Opening a project, the shared chat and the worker's build steps use the
+      two-phase refresh; repeated contention falls back to an under-lock open for project attach.
       — claimed: AlexJoaquimPereira, branch refactor/r2.2-refresh-outside-lock
 - [x] Offer OpenCode locally and over SSH with its own visible chat models and supported thinking
       depths (Low, Medium, High, Xhigh, Max) in settings and headless clients. Choices are validated

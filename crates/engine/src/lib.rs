@@ -135,6 +135,15 @@ pub struct Engine {
 
 type AssetKeysCell = std::sync::Arc<KeysCell>;
 
+/// How many times a project refresh retries when another call changes the session while its files
+/// are being read outside the lock.
+const PROJECT_REFRESH_TRIES: usize = 8;
+
+/// The bounded refresh loop ran out of stable snapshots; callers may retry later.
+fn project_refresh_busy() -> ToolError {
+    ToolError::new(ErrorCode::TimedOut, "The project kept changing while its records were being read.").with_remediation("Try again.")
+}
+
 /// The asset keys in use, and a lock that loads take in turn, so the keychain is read outside
 /// the lock every tool call takes and a slow load still can't land after a newer one.
 #[derive(Default)]
@@ -206,6 +215,48 @@ impl Engine {
                 asset_keys,
             }
         })
+    }
+
+    /// Open `project` on this engine, reading and hashing its stored records outside the session
+    /// lock. The lock is taken only to snapshot what may be reused and to swap in the prepared
+    /// result. If another call changes the project meanwhile, the preparation starts again from
+    /// the new session state; after repeated contention it falls back to opening under the lock
+    /// so a caller such as build attach is not failed by a busy project.
+    pub fn open_project(&self, project: crate::project::Project) -> Result<(), ToolError> {
+        for _ in 0..PROJECT_REFRESH_TRIES {
+            let seed = {
+                let session = self.session();
+                session.project_refresh_seed(&project.root)
+            };
+            let prepared = crate::session::PreparedProjectRefresh::read(project.clone(), &seed)?;
+            let mut session = self.session();
+            if session.apply_project_refresh(prepared, &seed) {
+                return Ok(());
+            }
+        }
+        let mut session = self.session();
+        session.open_project(project)
+    }
+
+    /// Refresh the currently open project through [`Engine::open_project`]'s two-phase read and
+    /// swap, without holding the session lock during file I/O. Does nothing when no project is
+    /// open. Returns a timed-out error if the project keeps changing through every read.
+    pub fn refresh_open_project(&self) -> Result<(), ToolError> {
+        for _ in 0..PROJECT_REFRESH_TRIES {
+            let (seed, project) = {
+                let session = self.session();
+                match &session.project {
+                    Some(project) => (session.project_refresh_seed(&project.root), project.clone()),
+                    None => return Ok(()),
+                }
+            };
+            let prepared = crate::session::PreparedProjectRefresh::read(project, &seed)?;
+            let mut session = self.session();
+            if session.apply_project_refresh(prepared, &seed) {
+                return Ok(());
+            }
+        }
+        Err(project_refresh_busy())
     }
 
     /// Load the asset keys this engine and the runs beside it spend from, and use them in

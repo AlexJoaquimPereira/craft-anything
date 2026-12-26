@@ -23,6 +23,7 @@ use crate::{AgentEvent, AiHub, BackendKind, Conversation, Role};
 use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
+use craft_anything_engine::session::{PreparedProjectRefresh, ProjectRefreshSeed};
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
 use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
@@ -981,11 +982,10 @@ impl Worker {
         let dir = ws.investigation_dir();
         let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
         if let Some(app) = self.engine.app() {
-            app.session().open_project(project.clone())?;
+            app.open_project(project.clone())?;
         }
-        let mut s = self.engine.session();
-        s.open_project(project)?;
-        s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        self.engine.open_project(project)?;
+        self.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         Ok(())
     }
 
@@ -2192,6 +2192,8 @@ impl Worker {
         self.converse_turn(ws, agent, text, false, false)
     }
 
+    /// Pump one turn (a retry when `retry` is set) through the agent until it ends, relaying
+    /// events, notes and any investigation refresh needed after its tools.
     fn converse_turn(
         &mut self,
         ws: &mut Workspace,
@@ -2218,6 +2220,9 @@ impl Worker {
         // session when its last one finishes: the refresh waits for a free moment, so the loop
         // keeps reading what that tool says meanwhile.
         let mut refresh = false;
+        // A refresh whose files were read off the session lock; it waits for the session to be
+        // free before swapping the result in.
+        let mut pending_refresh: Option<PendingRefresh> = None;
         // Steps that run unusually long are named in the feed (#2429), never stopped.
         let mut long = long_step::LongSteps::new(self.long_step);
         let roots = [ws.app_dir(), ws.root.clone()];
@@ -2242,9 +2247,15 @@ impl Worker {
                     *remediation = Some(guidance);
                 }
                 long.observe(&e, Instant::now(), &roots);
-                refresh |= matches!(e, AgentEvent::ToolFinished { .. });
+                if matches!(e, AgentEvent::ToolFinished { .. }) {
+                    // A tool just finished: any prepared refresh may predate writes made through
+                    // a separate process, so read again instead of swapping the old result in.
+                    pending_refresh = None;
+                    refresh = true;
+                }
                 if matches!(e, AgentEvent::TurnDone { .. }) {
-                    refresh_investigation(&mut self.shown().session(), ws);
+                    pending_refresh = None;
+                    refresh_investigation(&self.shown(), ws);
                     refresh = false;
                 }
                 match &e {
@@ -2315,9 +2326,29 @@ impl Worker {
                     return Ok(reply);
                 }
             }
-            if refresh && let Some(mut session) = self.shown().try_session() {
-                refresh_investigation(&mut session, ws);
-                refresh = false;
+            if refresh && pending_refresh.is_none() {
+                // Read and hash outside the session lock; this turn loop waits for the read, but
+                // other tools can keep using the session meanwhile.
+                match refresh_start(&self.shown(), ws, true) {
+                    RefreshStart::NotOpen => refresh = false,
+                    RefreshStart::Busy => {}
+                    RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
+                        Ok(prepared) => pending_refresh = Some(PendingRefresh { seed, prepared }),
+                        Err(error) => {
+                            log::warn!("Couldn't refresh the investigation: {}", error.message);
+                            refresh = false;
+                        }
+                    },
+                }
+            }
+            if let Some(pending) = pending_refresh.take() {
+                if let Some(mut session) = self.shown().try_session() {
+                    if session.apply_project_refresh(pending.prepared, &pending.seed) {
+                        refresh = false;
+                    }
+                } else {
+                    pending_refresh = Some(pending);
+                }
             }
             if !self.stop.is_cancelled() {
                 for text in long.due(Instant::now()) {
@@ -2334,10 +2365,30 @@ impl Worker {
                 // but a stop never waits long on a tool that holds the session (#1746 review).
                 if refresh {
                     let until = Instant::now() + LEAVING_REFRESH_WAIT;
+                    // A read already under way finishes before the deadline is checked; the
+                    // deadline still bounds waiting on another tool's session lock, as before.
                     loop {
-                        if let Some(mut session) = self.shown().try_session() {
-                            refresh_investigation(&mut session, ws);
-                            break;
+                        if pending_refresh.is_none() {
+                            match refresh_start(&self.shown(), ws, true) {
+                                RefreshStart::NotOpen => break,
+                                RefreshStart::Busy => {}
+                                RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
+                                    Ok(prepared) => pending_refresh = Some(PendingRefresh { seed, prepared }),
+                                    Err(error) => {
+                                        log::warn!("Couldn't refresh the investigation: {}", error.message);
+                                        break;
+                                    }
+                                },
+                            }
+                        }
+                        if let Some(pending) = pending_refresh.take() {
+                            if let Some(mut session) = self.shown().try_session() {
+                                if session.apply_project_refresh(pending.prepared, &pending.seed) {
+                                    break;
+                                }
+                            } else {
+                                pending_refresh = Some(pending);
+                            }
                         }
                         if Instant::now() >= until {
                             log::warn!("Left without refreshing the investigation: another tool still holds the session.");
@@ -2451,15 +2502,60 @@ fn left_notes_are_a_request(ws: &mut Workspace) {
     }
 }
 
-/// Read the investigation again after the builder's tools changed it; a view refresh, so a failure
-/// is only logged.
-fn refresh_investigation(session: &mut craft_anything_engine::Session, ws: &Workspace) {
-    let project = session.project.clone().filter(|project| project.root == ws.investigation_dir());
-    if let Some(project) = project
-        && let Err(error) = session.open_project(project)
-    {
-        log::warn!("Couldn't refresh the investigation: {}", error.message);
+/// A project refresh whose files were read outside the session lock and which is ready to swap in.
+struct PendingRefresh {
+    seed: Box<ProjectRefreshSeed>,
+    prepared: PreparedProjectRefresh,
+}
+
+/// How a nonblocking refresh attempt starts: ready to read files, nothing to refresh, or the
+/// engine session is still busy with another call.
+enum RefreshStart {
+    Ready(Box<ProjectRefreshSeed>, Project),
+    NotOpen,
+    Busy,
+}
+
+/// Take the session state needed for a refresh without doing file I/O under the session lock.
+fn refresh_start(engine: &Arc<Engine>, ws: &Workspace, nonblocking: bool) -> RefreshStart {
+    let target = ws.investigation_dir();
+    let session = if nonblocking {
+        match engine.try_session() {
+            Some(session) => session,
+            None => return RefreshStart::Busy,
+        }
+    } else {
+        engine.session()
+    };
+    let Some(project) = session.project.clone().filter(|project| project.root == target) else {
+        return RefreshStart::NotOpen;
+    };
+    let seed = session.project_refresh_seed(&target);
+    RefreshStart::Ready(Box::new(seed), project)
+}
+
+/// Read the investigation again after the builder's tools changed it; a view refresh, so a
+/// failure is only logged. File reads and hashing happen before taking the session lock, and
+/// another call changing the session meanwhile makes the refresh prepare again.
+fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
+    const TRIES: usize = 8;
+    for _ in 0..TRIES {
+        let RefreshStart::Ready(seed, project) = refresh_start(engine, ws, false) else {
+            return;
+        };
+        let prepared = match PreparedProjectRefresh::read(project, &seed) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                log::warn!("Couldn't refresh the investigation: {}", error.message);
+                return;
+            }
+        };
+        let mut session = engine.session();
+        if session.apply_project_refresh(prepared, &seed) {
+            return;
+        }
     }
+    log::warn!("Couldn't refresh the investigation: the project kept changing while it was being read.");
 }
 
 /// What the tools working for the builder say that the feed hasn't shown yet (a decompile waiting

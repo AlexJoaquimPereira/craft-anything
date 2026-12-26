@@ -224,7 +224,9 @@ pub fn cached(session: &Session) -> Investigation {
     session.ext.get::<Slot>().map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).value.clone()).unwrap_or_default()
 }
 
+/// Cache parsed investigation state for the session and invalidate any prepared refresh.
 pub(crate) fn cache(session: &mut Session, investigation: Investigation) {
+    session.note_project_changed();
     let next = CachedInvestigation { value: investigation, loaded: None };
     match session.ext.get::<Slot>() {
         Some(slot) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = next,
@@ -232,26 +234,55 @@ pub(crate) fn cache(session: &mut Session, investigation: Investigation) {
     }
 }
 
-/// Refresh the display snapshot without reparsing unchanged state. Compare the bytes, not a
-/// timestamp or a revision alone: another writer can preserve either while changing the file.
-pub(crate) fn refresh(session: &mut Session) {
-    let Some(directory) = dir(session) else { return };
+/// The path and complete-file digest of cached investigation state, when it came from a file.
+pub(crate) fn loaded_identity(session: &Session) -> Option<(PathBuf, String)> {
+    session.ext.get::<Slot>().and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).loaded.clone())
+}
+
+/// The cached investigation state read before taking the session lock. The caller applies it
+/// once it holds the session, so the state file's read and digest stay off that lock.
+pub(crate) enum PreparedInvestigationRefresh {
+    /// `state.json` couldn't be read (including when it is absent): the cache starts empty.
+    Unreadable,
+    /// `state.json` has the same path and complete-file digest already verified in the cache.
+    Unchanged,
+    /// `state.json` was read and parsed; `loaded` is its path and complete-file digest.
+    Loaded { loaded: (PathBuf, String), value: Box<Investigation> },
+}
+
+/// Read `state.json` and its digest outside the session lock. Parsing is forgiving exactly as
+/// before: malformed state becomes the default.
+pub(crate) fn prepare_refresh(project_root: &std::path::Path, known: Option<&(PathBuf, String)>) -> PreparedInvestigationRefresh {
+    let directory = project_root.join("investigation");
     let bytes = match std::fs::read(directory.join("state.json")) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            cache(session, Investigation::default());
-            return;
-        }
+        Err(_) => return PreparedInvestigationRefresh::Unreadable,
     };
     let loaded = (directory, craft_anything_evidence::sha256_hex(&bytes));
-    if let Some(slot) = session.ext.get::<Slot>()
-        && slot.lock().unwrap_or_else(PoisonError::into_inner).loaded.as_ref() == Some(&loaded)
-    {
-        return;
+    if known == Some(&loaded) {
+        return PreparedInvestigationRefresh::Unchanged;
     }
-    cache(session, serde_json::from_slice(&bytes).unwrap_or_default());
-    if let Some(slot) = session.ext.get::<Slot>() {
-        slot.lock().unwrap_or_else(PoisonError::into_inner).loaded = Some(loaded);
+    let value = Box::new(serde_json::from_slice(&bytes).unwrap_or_default());
+    PreparedInvestigationRefresh::Loaded { loaded, value }
+}
+
+/// Swap in the investigation state prepared outside the session lock. Compare the bytes, not a
+/// timestamp or a revision alone: another writer can preserve either while changing the file.
+pub(crate) fn apply_refresh(session: &mut Session, prepared: PreparedInvestigationRefresh) {
+    match prepared {
+        PreparedInvestigationRefresh::Unreadable => cache(session, Investigation::default()),
+        PreparedInvestigationRefresh::Unchanged => {}
+        PreparedInvestigationRefresh::Loaded { loaded, value } => {
+            if let Some(slot) = session.ext.get::<Slot>()
+                && slot.lock().unwrap_or_else(PoisonError::into_inner).loaded.as_ref() == Some(&loaded)
+            {
+                return;
+            }
+            cache(session, *value);
+            if let Some(slot) = session.ext.get::<Slot>() {
+                slot.lock().unwrap_or_else(PoisonError::into_inner).loaded = Some(loaded);
+            }
+        }
     }
 }
 

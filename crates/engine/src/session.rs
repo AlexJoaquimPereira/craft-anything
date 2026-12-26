@@ -6,6 +6,7 @@ use crate::target::{Target, TargetId};
 use craft_anything_evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Per-target annotations made by people or agents (names, comments, bookmarks).
@@ -82,6 +83,8 @@ const MAX_LOADED_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct Session {
     pub settings: Settings,
+    /// The open project. Use [`Session::project_mut`] for changes so a refresh prepared before
+    /// them is refused; direct assignment bypasses the refresh version.
     pub project: Option<Project>,
     targets: BTreeMap<TargetId, OpenTarget>,
     active: Option<TargetId>,
@@ -96,6 +99,9 @@ pub struct Session {
     /// corresponding ledger values, so replacing one locally invalidates its digest.
     project_evidence_digests: HashMap<String, String>,
     project_evidence_root: Option<std::path::PathBuf>,
+    /// Bumped whenever project-backed session state changes, so a refresh prepared without the
+    /// session lock can tell that its snapshot is stale before swapping it in.
+    project_refresh_version: u64,
     /// Session-wide caches not tied to a target (device lists, browser connections…).
     pub ext: Extensions,
     /// Where this session keeps config.toml and plugin caches, when not the usual folder
@@ -110,10 +116,169 @@ pub struct Session {
     pub cargo_env: Option<crate::outputs::CargoEnv>,
 }
 
+/// Session state used to prepare a project refresh without holding the session lock. Keeping its
+/// version lets [`Session::apply_project_refresh`] refuse a snapshot overtaken by another change.
+#[derive(Debug)]
+pub struct ProjectRefreshSeed {
+    version: u64,
+    root: PathBuf,
+    previous: HashMap<String, String>,
+    annotations: Vec<(TargetId, String)>,
+    investigation: Option<(PathBuf, String)>,
+}
+
+/// One verified stored evidence record selected for a prepared refresh.
+struct PreparedEvidence {
+    id: String,
+    evidence: Option<Evidence>,
+}
+
+/// Everything read from a project before taking the session lock: its unknowns, evidence records
+/// and digests, the investigation state, and stored annotations when no project is open yet.
+/// Applying it needs only the session lock to swap the verified snapshot into place.
+pub struct PreparedProjectRefresh {
+    project: Project,
+    unknowns: Vec<Unknown>,
+    records: Vec<PreparedEvidence>,
+    digests: HashMap<String, String>,
+    unloaded_evidence: usize,
+    annotations: Vec<(TargetId, Result<Annotations, ToolError>)>,
+    investigation: crate::tools::investigation_tools::PreparedInvestigationRefresh,
+}
+
+impl PreparedProjectRefresh {
+    /// Read and verify a project's refresh inputs without taking the session lock. The caller
+    /// can prepare while other tools use the session, then pass this and `seed` to
+    /// [`Session::apply_project_refresh`].
+    pub fn read(project: Project, seed: &ProjectRefreshSeed) -> Result<Self, ToolError> {
+        if seed.root != crate::workspace::normalized(&project.root) {
+            return Err(ToolError::internal("The project refresh seed belongs to another project.").with_remediation("Try again."));
+        }
+        // Read the new project's questions first: a failed read leaves the current project as it was.
+        let unknowns = project.load_unknowns()?;
+        let annotations = seed.annotations.iter().map(|(id, sha256)| (id.clone(), project.load_annotations(sha256))).collect();
+        let mut stored = project.evidence_files();
+        // Newest first, so the budget keeps the most recent work.
+        stored.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+        let mut records = Vec::new();
+        let mut digests = HashMap::new();
+        let mut loaded_count = 0usize;
+        let mut bytes = 0u64;
+        let mut unloaded_evidence = 0;
+        for (i, f) in stored.iter().enumerate() {
+            if loaded_count >= MAX_LOADED_EVIDENCE || bytes.saturating_add(f.bytes) > MAX_LOADED_EVIDENCE_BYTES {
+                unloaded_evidence = stored.len().saturating_sub(i);
+                break;
+            }
+            let previous = seed.previous.get(&f.id).map(String::as_str);
+            match project.refresh_evidence(&f.id, previous) {
+                Ok((evidence, digest)) => {
+                    // Reusing an allocation does not make the record free: it consumes the same
+                    // count and byte budgets as a fresh load, and only selected digests survive.
+                    loaded_count += 1;
+                    bytes = bytes.saturating_add(f.bytes);
+                    digests.insert(f.id.clone(), digest);
+                    records.push(PreparedEvidence { id: f.id.clone(), evidence });
+                }
+                Err(e) => log::warn!("skipping project evidence {}: {}", f.id, e.message),
+            }
+        }
+        let investigation = crate::tools::investigation_tools::prepare_refresh(&project.root, seed.investigation.as_ref());
+        Ok(PreparedProjectRefresh { project, unknowns, records, digests, unloaded_evidence, annotations, investigation })
+    }
+}
+
 impl Session {
+    /// Record that project-backed session state changed, so any prepared refresh is re-read.
+    pub(crate) fn note_project_changed(&mut self) {
+        self.project_refresh_version = self.project_refresh_version.wrapping_add(1);
+    }
+
+    /// The snapshot a refresh may reuse while reading files outside the session lock. It carries
+    /// the verified digests of records in the ledger and, when no project is open yet, the open
+    /// targets whose stored annotations the first project will load.
+    pub fn project_refresh_seed(&self, root: &Path) -> ProjectRefreshSeed {
+        let root = crate::workspace::normalized(root);
+        let same = self.project.as_ref().is_some_and(|p| crate::workspace::normalized(&p.root) == root) && self.project_evidence_root.as_ref() == Some(&root);
+        let previous = if same {
+            self.project_evidence_digests.iter().filter(|(id, _)| self.ledger.contains_key(*id)).map(|(id, digest)| (id.clone(), digest.clone())).collect()
+        } else {
+            HashMap::new()
+        };
+        let annotations = if self.project.is_none() {
+            self.targets.values().map(|target| (target.target.id.clone(), target.target.sha256.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        let investigation = crate::tools::investigation_tools::loaded_identity(self);
+        ProjectRefreshSeed { version: self.project_refresh_version, root, previous, annotations, investigation }
+    }
+
+    /// Swap in a project refresh prepared outside the session lock. Returns `false` without
+    /// changing anything when the session changed after its seed was taken; the caller re-reads
+    /// the project and tries again.
+    pub fn apply_project_refresh(&mut self, prepared: PreparedProjectRefresh, seed: &ProjectRefreshSeed) -> bool {
+        if seed.version != self.project_refresh_version || seed.root != crate::workspace::normalized(&prepared.project.root) {
+            return false;
+        }
+        let PreparedProjectRefresh { project, unknowns, records, digests, unloaded_evidence, annotations, investigation } = prepared;
+        let root = seed.root.clone();
+        let first_open = self.project.is_none();
+        let switched = self.project.as_ref().is_some_and(|open| crate::workspace::normalized(&open.root) != root);
+        if switched {
+            self.clear_ledger();
+            // The old project's targets aren't this one's: a report would name them, and
+            // save_annotations would write their annotations into this project's store.
+            self.targets.clear();
+            self.active = None;
+        } else if first_open {
+            let mut loaded: HashMap<_, _> = annotations.into_iter().collect();
+            for open_target in self.targets.values_mut() {
+                let Some(result) = loaded.remove(&open_target.target.id) else { continue };
+                match result {
+                    Ok(mut stored) => {
+                        let unsaved = std::mem::take(&mut open_target.annotations);
+                        stored.merge_unsaved(unsaved);
+                        open_target.annotations = stored;
+                    }
+                    Err(e) if e.code == ErrorCode::NotFound => {}
+                    Err(e) => log::warn!("skipping stored annotations for {}: {}", open_target.target.id, e.message),
+                }
+            }
+        }
+        self.unloaded_evidence = unloaded_evidence;
+        for u in unknowns {
+            self.unknowns.insert(u.id.clone(), u);
+        }
+        // Oldest first into the ledger so `ledger()` (newest first) matches write order.
+        for record in records.into_iter().rev() {
+            let Some(mut ev) = record.evidence else { continue };
+            self.keep_mark(&mut ev);
+            if !self.ledger.contains_key(&record.id) {
+                self.order.push(record.id.clone());
+            }
+            self.ledger.insert(record.id, ev);
+        }
+        self.project_evidence_digests = digests;
+        self.project_evidence_root = Some(root);
+        self.project = Some(project);
+        crate::tools::investigation_tools::apply_refresh(self, investigation);
+        self.note_project_changed();
+        true
+    }
+
     /// The root of the open project, if one is open.
     pub fn project_root(&self) -> Option<std::path::PathBuf> {
         self.project.as_ref().map(|p| p.root.clone())
+    }
+
+    /// Mutable access to the open project. Marks the project changed so a refresh prepared before
+    /// the caller's change is refused and reads the new state instead of overwriting it.
+    pub fn project_mut(&mut self) -> Option<&mut Project> {
+        if self.project.is_some() {
+            self.note_project_changed();
+        }
+        self.project.as_mut()
     }
 
     pub fn new(settings: Settings) -> Self {
@@ -165,8 +330,10 @@ impl Session {
         }
         if let (Some(mine), Some(theirs)) = (self.project.as_mut(), app.project.as_ref())
             && mine.root == theirs.root
+            && mine.meta.allowed_tools != theirs.meta.allowed_tools
         {
             mine.meta.allowed_tools.clone_from(&theirs.meta.allowed_tools);
+            self.note_project_changed();
         }
     }
 
@@ -233,13 +400,17 @@ impl Session {
             project.store_unknown(unknown)?;
         }
         self.project = Some(project);
+        self.note_project_changed();
         if let Err(error) = crate::tools::investigation_tools::save_new_project(self, investigation) {
             self.project = None;
+            self.note_project_changed();
             return Err(error);
         }
         Ok(root)
     }
 
+    /// Add an open target and make it active, loading its stored annotations when a project is
+    /// open; with no project open, the first project later loads them during its refresh.
     pub fn add_target(&mut self, target: Target) -> TargetId {
         let id = target.id.clone();
         let annotations = self
@@ -256,6 +427,9 @@ impl Session {
             .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
+        if self.project.is_none() {
+            self.note_project_changed();
+        }
         id
     }
 
@@ -331,6 +505,7 @@ impl Session {
             self.order.push(ev.id.clone());
         }
         self.ledger.insert(ev.id.clone(), ev);
+        self.note_project_changed();
         Ok(())
     }
 
@@ -370,6 +545,8 @@ impl Session {
         self.unloaded_evidence
     }
 
+    /// Clear the evidence ledger, unknowns, unloaded count and verified digests; open targets
+    /// stay and a prepared refresh is refused.
     pub fn clear_ledger(&mut self) {
         self.ledger.clear();
         self.order.clear();
@@ -377,6 +554,7 @@ impl Session {
         self.unloaded_evidence = 0;
         self.project_evidence_digests.clear();
         self.project_evidence_root = None;
+        self.note_project_changed();
     }
 
     /// Detach any open project and clear its loaded ledger, open questions, open targets and cached
@@ -413,15 +591,22 @@ impl Session {
         self.unknowns.get(id)
     }
 
+    /// Store an unknown in the open project and remember it in the session.
     pub fn put_unknown(&mut self, u: Unknown) -> Result<(), ToolError> {
         if let Some(project) = &self.project {
             project.store_unknown(&u)?;
         }
         self.unknowns.insert(u.id.clone(), u);
+        self.note_project_changed();
         Ok(())
     }
 
+    /// Mutable access to a cached unknown; marks the project changed so a prepared refresh
+    /// cannot overwrite the edit.
     pub fn unknown_mut(&mut self, id: &str) -> Option<&mut Unknown> {
+        if self.unknowns.contains_key(id) {
+            self.note_project_changed();
+        }
         self.unknowns.get_mut(id)
     }
 
@@ -438,79 +623,17 @@ impl Session {
     /// to [`MAX_LOADED_EVIDENCE`] records and a byte budget; the rest stay on disk and resolve by
     /// id. New or changed records pass their integrity check; tampered or unreadable ones are
     /// skipped. Unchanged records reuse the verified ledger value after checking a digest of the
-    /// entire file, including display fields. Refresh still scans and reads the stored files.
+    /// entire file, including display fields.
+    ///
+    /// This convenience method reads the project while the caller already owns the session. A
+    /// caller sharing an engine with other threads should read in [`PreparedProjectRefresh::read`]
+    /// first, then take the session lock only to call [`Session::apply_project_refresh`].
     pub fn open_project(&mut self, project: Project) -> Result<(), ToolError> {
-        // Read the new project's questions first: a failed read leaves the current project as it was.
-        let unknowns = project.load_unknowns()?;
-        let first_open = self.project.is_none();
-        let switched = self.project.as_ref().is_some_and(|open| crate::workspace::normalized(&open.root) != crate::workspace::normalized(&project.root));
-        if switched {
-            self.clear_ledger();
-            // The old project's targets aren't this one's: a report would name them, and
-            // save_annotations would write their annotations into this project's store.
-            self.targets.clear();
-            self.active = None;
-        } else if first_open {
-            for open_target in self.targets.values_mut() {
-                match project.load_annotations(&open_target.target.sha256) {
-                    Ok(mut stored) => {
-                        let unsaved = std::mem::take(&mut open_target.annotations);
-                        stored.merge_unsaved(unsaved);
-                        open_target.annotations = stored;
-                    }
-                    Err(e) if e.code == ErrorCode::NotFound => {}
-                    Err(e) => log::warn!("skipping stored annotations for {}: {}", open_target.target.id, e.message),
-                }
-            }
+        let seed = self.project_refresh_seed(&project.root);
+        let prepared = PreparedProjectRefresh::read(project, &seed)?;
+        if !self.apply_project_refresh(prepared, &seed) {
+            return Err(ToolError::internal("The project changed while its records were being read.").with_remediation("Try again."));
         }
-        let root = crate::workspace::normalized(&project.root);
-        if self.project_evidence_root.as_ref() != Some(&root) {
-            self.project_evidence_digests.clear();
-        }
-        // Recomputed below; an old count from a larger open must not survive this one.
-        self.unloaded_evidence = 0;
-        for u in unknowns {
-            self.unknowns.insert(u.id.clone(), u);
-        }
-        let mut stored = project.evidence_files();
-        // Newest first, so the budget keeps the most recent work.
-        stored.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
-        let mut loaded = Vec::new();
-        let mut loaded_count = 0usize;
-        let mut digests = HashMap::new();
-        let mut bytes = 0u64;
-        for (i, f) in stored.iter().enumerate() {
-            if loaded_count >= MAX_LOADED_EVIDENCE || bytes.saturating_add(f.bytes) > MAX_LOADED_EVIDENCE_BYTES {
-                self.unloaded_evidence = stored.len().saturating_sub(i);
-                break;
-            }
-            let previous = self.project_evidence_digests.get(&f.id).filter(|_| self.ledger.contains_key(&f.id)).map(String::as_str);
-            match project.refresh_evidence(&f.id, previous) {
-                Ok((evidence, digest)) => {
-                    // Reusing an allocation does not make the record free: it consumes the same
-                    // count and byte budgets as a fresh load, and only selected digests survive.
-                    loaded_count += 1;
-                    bytes = bytes.saturating_add(f.bytes);
-                    digests.insert(f.id.clone(), digest);
-                    if let Some(ev) = evidence {
-                        loaded.push(ev);
-                    }
-                }
-                Err(e) => log::warn!("skipping project evidence {}: {}", f.id, e.message),
-            }
-        }
-        // Oldest first into the ledger so `ledger()` (newest first) matches write order.
-        for mut ev in loaded.into_iter().rev() {
-            self.keep_mark(&mut ev);
-            if !self.ledger.contains_key(&ev.id) {
-                self.order.push(ev.id.clone());
-            }
-            self.ledger.insert(ev.id.clone(), ev);
-        }
-        self.project_evidence_digests = digests;
-        self.project_evidence_root = Some(root);
-        self.project = Some(project);
-        crate::tools::investigation_tools::refresh(self);
         Ok(())
     }
 }

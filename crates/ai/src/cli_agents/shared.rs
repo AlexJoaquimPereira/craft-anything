@@ -22,6 +22,8 @@ pub(crate) struct SharedConversation {
 }
 
 impl SharedConversation {
+    /// Start the shared-chat worker and its command and event channels, so preparation, polling
+    /// and project refresh run off the drawing thread.
     pub(crate) fn new(engine: Arc<Engine>, keys: crate::KeyStore, entry: BackendEntry, beginner: bool, detach_workspace: bool) -> Result<Self, ToolError> {
         let (commands, requests) = std::sync::mpsc::channel();
         let (output, events) = std::sync::mpsc::channel();
@@ -35,6 +37,8 @@ impl SharedConversation {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut conversation: Option<Box<dyn Conversation>> = None;
                     let mut context: Option<Value> = None;
+                    let mut refresh_pending = false;
+                    let mut refresh_warned = false;
                     loop {
                         match requests.recv_timeout(Duration::from_millis(25)) {
                             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
@@ -84,17 +88,26 @@ impl SharedConversation {
                         let Some(conversation) = conversation.as_mut() else { continue };
                         let events = conversation.poll();
                         if events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. })) {
-                            let refresh = {
-                                let mut session = engine.session();
-                                let project = session.project.clone();
-                                project.map(|project| session.open_project(project)).transpose()
-                            };
-                            if let Err(error) = refresh {
-                                let _ = output.send(AgentEvent::Error {
-                                    message: format!("Couldn't refresh the shared investigation: {}", error.message),
-                                    remediation: error.remediation,
-                                    log: None,
-                                });
+                            refresh_pending = true;
+                            refresh_warned = false;
+                        }
+                        if refresh_pending {
+                            match engine.refresh_open_project() {
+                                Ok(()) => refresh_pending = false,
+                                Err(error) if error.code == craft_anything_evidence::ErrorCode::TimedOut => {
+                                    if !refresh_warned {
+                                        log::warn!("Couldn't refresh the shared investigation yet: {}", error.message);
+                                        refresh_warned = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    refresh_pending = false;
+                                    let _ = output.send(AgentEvent::Error {
+                                        message: format!("Couldn't refresh the shared investigation: {}", error.message),
+                                        remediation: error.remediation,
+                                        log: None,
+                                    });
+                                }
                             }
                         }
                         *saved_session.lock().unwrap_or_else(PoisonError::into_inner) = conversation.session_id();
