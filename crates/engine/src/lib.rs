@@ -139,9 +139,9 @@ type AssetKeysCell = std::sync::Arc<KeysCell>;
 /// are being read outside the lock.
 const PROJECT_REFRESH_TRIES: usize = 8;
 
-/// The bounded refresh loop ran out of stable snapshots; callers may retry later.
+/// The refresh couldn't take a stable snapshot because the session is busy or kept changing.
 fn project_refresh_busy() -> ToolError {
-    ToolError::new(ErrorCode::TimedOut, "The project kept changing while its records were being read.").with_remediation("Try again.")
+    ToolError::new(ErrorCode::TimedOut, "The project is busy or changed while it was being refreshed.").with_remediation("Try again.")
 }
 
 /// The asset keys in use, and a lock that loads take in turn, so the keychain is read outside
@@ -224,17 +224,19 @@ impl Engine {
     /// so a caller such as build attach is not failed by a busy project.
     pub fn open_project(&self, project: crate::project::Project) -> Result<(), ToolError> {
         for _ in 0..PROJECT_REFRESH_TRIES {
-            let seed = {
+            let (seed, project) = {
                 let session = self.session();
-                session.project_refresh_seed(&project.root)
+                let seed = session.project_refresh_seed(&project.root);
+                (seed, session.project_snapshot_for_refresh(&project))
             };
-            let prepared = crate::session::PreparedProjectRefresh::read(project.clone(), &seed)?;
+            let prepared = crate::session::PreparedProjectRefresh::read(project, &seed)?;
             let mut session = self.session();
             if session.apply_project_refresh(prepared, &seed) {
                 return Ok(());
             }
         }
         let mut session = self.session();
+        let project = session.project_snapshot_for_refresh(&project);
         session.open_project(project)
     }
 
@@ -257,6 +259,22 @@ impl Engine {
             }
         }
         Err(project_refresh_busy())
+    }
+
+    /// One non-blocking attempt to refresh the currently open project through the same two-phase
+    /// read and swap as [`Engine::refresh_open_project`]. Returns a timed-out error immediately
+    /// when the session is busy or changes during preparation, leaving the caller to retry.
+    pub fn try_refresh_open_project(&self) -> Result<(), ToolError> {
+        let (seed, project) = {
+            let Some(session) = self.try_session() else { return Err(project_refresh_busy()) };
+            match &session.project {
+                Some(project) => (session.project_refresh_seed(&project.root), project.clone()),
+                None => return Ok(()),
+            }
+        };
+        let prepared = crate::session::PreparedProjectRefresh::read(project, &seed)?;
+        let Some(mut session) = self.try_session() else { return Err(project_refresh_busy()) };
+        if session.apply_project_refresh(prepared, &seed) { Ok(()) } else { Err(project_refresh_busy()) }
     }
 
     /// Load the asset keys this engine and the runs beside it spend from, and use them in

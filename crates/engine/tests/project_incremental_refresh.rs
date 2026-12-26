@@ -323,6 +323,45 @@ fn an_unknown_change_refuses_a_prepared_refresh() {
 }
 
 #[test]
+fn engine_open_same_root_preserves_current_metadata_and_other_roots_use_supplied_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = project(&dir.path().join("project.cany"));
+    let engine = Engine::new(Session::isolated(dir.path()));
+    engine.open_project(first.clone()).unwrap();
+    engine.session().project_mut().unwrap().meta.allowed_tools.push("run_program".into());
+
+    // Same root: the older supplied snapshot must not replace the session's newer allow-list.
+    engine.open_project(first).unwrap();
+    assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["run_program"]);
+
+    // Another root: keep the supplied project's metadata rather than the currently open one.
+    let mut other = project(&dir.path().join("other.cany"));
+    other.meta.allowed_tools.push("other_tool".into());
+    engine.open_project(other).unwrap();
+    assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["other_tool"]);
+}
+
+#[test]
+fn try_refresh_open_project_returns_while_another_thread_holds_the_session() {
+    use std::sync::{Arc, mpsc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = project(&dir.path().join("project.cany"));
+    let engine = Arc::new(Engine::new(Session::isolated(dir.path())));
+    engine.open_project(project).unwrap();
+    let locked = engine.session();
+    let (tx, rx) = mpsc::channel();
+    let worker = engine.clone();
+    let handle = std::thread::spawn(move || {
+        tx.send(worker.try_refresh_open_project()).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(5)).expect("a non-blocking refresh must return while another thread holds the session");
+    assert_eq!(result.unwrap_err().code, craft_anything_evidence::ErrorCode::TimedOut);
+    drop(locked);
+    handle.join().unwrap();
+}
+
+#[test]
 fn engine_open_and_refresh_keep_the_project_current() {
     let dir = tempfile::tempdir().unwrap();
     let project = project(&dir.path().join("project.cany"));

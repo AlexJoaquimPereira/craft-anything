@@ -92,7 +92,7 @@ impl SharedConversation {
                             refresh_warned = false;
                         }
                         if refresh_pending {
-                            match engine.refresh_open_project() {
+                            match engine.try_refresh_open_project() {
                                 Ok(()) => refresh_pending = false,
                                 Err(error) if error.code == craft_anything_evidence::ErrorCode::TimedOut => {
                                     if !refresh_warned {

@@ -214,6 +214,18 @@ impl Session {
         ProjectRefreshSeed { version: self.project_refresh_version, root, previous, annotations, investigation }
     }
 
+    /// The project metadata to install when opening `supplied`: the currently open project when
+    /// both name the same root, so saved metadata changes such as allowed tools survive the
+    /// refresh; otherwise the supplied project's metadata.
+    pub(crate) fn project_snapshot_for_refresh(&self, supplied: &Project) -> Project {
+        if let Some(open) = &self.project
+            && crate::workspace::normalized(&open.root) == crate::workspace::normalized(&supplied.root)
+        {
+            return open.clone();
+        }
+        supplied.clone()
+    }
+
     /// Swap in a project refresh prepared outside the session lock. Returns `false` without
     /// changing anything when the session changed after its seed was taken; the caller re-reads
     /// the project and tries again.
