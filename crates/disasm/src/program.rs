@@ -1,9 +1,9 @@
 //! Whole-program analysis: function discovery, basic blocks and control flow, jump tables,
 //! cross-references, strings and their uses, import thunks, and the call graph.
 
-use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
+use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op, canonical_reg};
 use crate::image::Image;
-use crate::{Control, DisasmError};
+use crate::{Control, DisasmError, is_objc_message, objc_stubs};
 use craft_anything_formats::hex_addr;
 use craft_anything_formats::strings::Encoding;
 use craft_anything_formats::{Format, SymbolKind};
@@ -125,6 +125,13 @@ pub struct Function {
     pub blocks: Vec<Block>,
     pub calls: Vec<CallSite>,
     pub insn_count: u32,
+    /// Instructions the decoder doesn't know, and the address of the first.
+    pub undecoded: u32,
+    #[serde(with = "hex_addr::opt")]
+    pub first_undecoded: Option<u64>,
+    /// Those of them where reading stopped: they aren't in the body.
+    #[serde(skip)]
+    pub stopped_at: Vec<u64>,
     #[serde(with = "hex_addr")]
     pub end: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +141,9 @@ pub struct Function {
     pub unresolved_indirect_jumps: u32,
     #[serde(with = "hex_addr::vec")]
     pub tail_calls: Vec<u64>,
+    /// The instruction that leaves for each of `tail_calls`, in the same order.
+    #[serde(with = "hex_addr::vec")]
+    pub tail_sites: Vec<u64>,
     /// At least one return instruction was reached.
     pub returns: bool,
 }
@@ -151,6 +161,11 @@ impl Function {
     /// Addresses in gaps still need to be checked with `contains`.
     pub fn address_bounds(&self) -> Option<std::ops::Range<u64>> {
         self.blocks.iter().filter(|b| b.start < b.end).map(|b| b.start..b.end).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    }
+
+    /// (code, message) when instructions of the function couldn't be read.
+    pub fn undecoded_limitation(&self) -> Option<(String, String)> {
+        undecoded_in([self])
     }
 
     pub fn block_at(&self, addr: u64) -> Option<&Block> {
@@ -207,6 +222,8 @@ pub struct Program {
     block_index: BTreeMap<u64, (u64, u64)>,
     name_index: BTreeMap<String, u64>,
     symbol_noreturn: BTreeSet<u64>,
+    /// The stub of each import, by its address.
+    stubs: BTreeMap<u64, String>,
 }
 
 const NORETURN: &[&str] = &[
@@ -242,14 +259,155 @@ const NORETURN: &[&str] = &[
     "_ZSt9terminatev",
 ];
 
+const UNDECODED: &str = "instructions_not_decoded";
+
+/// More unknown instructions than this in a row are taken for data. Floating-point code can be
+/// long, and the decoder knows little of it.
+const MAX_UNDECODED_RUN: usize = 64;
+
+/// (code, message) when instructions of these functions couldn't be read.
+pub fn undecoded_in<'a>(functions: impl IntoIterator<Item = &'a Function>) -> Option<(String, String)> {
+    let (mut count, mut first) = (0u64, None);
+    for f in functions {
+        count += u64::from(f.undecoded);
+        first = first.into_iter().chain(f.first_undecoded).min();
+    }
+    let first = first?;
+    Some((
+        UNDECODED.into(),
+        format!("instructions the built-in disassembler doesn't know: {count}, the first at {first:#x}; what they do, and code after them, may be missing"),
+    ))
+}
+
 fn bare(name: &str) -> &str {
     let n = name.split('@').next().unwrap_or(name);
     n.strip_prefix("__imp_").unwrap_or(n)
 }
 
 fn is_noreturn(name: &str) -> bool {
+    if is_objc_message(name) {
+        return false;
+    }
     let b = bare(name);
     NORETURN.contains(&b) || NORETURN.contains(&b.strip_prefix('_').unwrap_or(b)) || b.contains("panicking5panic") || b.starts_with("core::panicking::")
+}
+
+/// These do have a return instruction, but it returns to another place: they load a saved stack first.
+fn returns_elsewhere(name: &str) -> bool {
+    matches!(bare(name).trim_start_matches('_'), "longjmp" | "siglongjmp" | "Unwind_Resume")
+}
+
+/// The program's own functions that never return. A name alone doesn't say so: a program can have an
+/// `err` of its own. So the bodies are read before any caller is, and a name goes when its body can
+/// return. The names left when the reading reaches a limit keep their answer.
+fn own_noreturn(ctx: &Ctx<'_>, known: &BTreeSet<u64>, ctl: &dyn Control) -> Result<BTreeSet<u64>, DisasmError> {
+    let mut never = BTreeSet::new();
+    // Where a body starts, and its size when the file says it.
+    let mut named: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut elsewhere = BTreeSet::new();
+    for s in ctx.img.bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && is_noreturn(&s.name)) {
+        let entry = clean_code_addr(ctx.mode, s.addr);
+        never.insert(entry);
+        if returns_elsewhere(&s.name) {
+            elsewhere.insert(entry);
+        } else {
+            let size = named.entry(entry).or_default();
+            *size = s.size.max(*size);
+        }
+    }
+    named.retain(|entry, _| !elsewhere.contains(entry));
+    let mut room = ctx.limits.max_total_insns;
+    // A name that goes can be what another one rested on. The rounds are few because a file could
+    // hold a chain of any length.
+    for _ in 0..8 {
+        let before = never.len();
+        for (&entry, &size) in &named {
+            if !never.contains(&entry) {
+                continue;
+            }
+            match can_return(ctx, known, &never, (entry, size), &mut room, ctl)? {
+                Some(true) => never.remove(&entry),
+                Some(false) => false,
+                None => return Ok(never),
+            };
+        }
+        if never.len() == before {
+            break;
+        }
+    }
+    Ok(never)
+}
+
+/// Whether a function can return to its caller: it holds a return, leaves the rest to code that can,
+/// or can't be read in full. `None` when there is no `room` left to read it.
+fn can_return(
+    ctx: &Ctx<'_>,
+    known: &BTreeSet<u64>,
+    never: &BTreeSet<u64>,
+    function: (u64, u64),
+    room: &mut usize,
+    ctl: &dyn Control,
+) -> Result<Option<bool>, DisasmError> {
+    let mut work = vec![function];
+    let mut seen = BTreeSet::new();
+    while let Some((entry, size)) = work.pop() {
+        if never.contains(&entry) && entry != function.0 || !seen.insert(entry) {
+            continue;
+        }
+        if ctl.cancelled() {
+            return Err(DisasmError::Cancelled);
+        }
+        let limits = Limits { max_insns_per_function: ctx.limits.max_insns_per_function.min(*room), ..ctx.limits.clone() };
+        let scan = scan_function(&Ctx { limits: &limits, sym_noreturn: never, ..*ctx }, entry, known);
+        *room = room.saturating_sub(scan.insns.len());
+        if scan.truncated && *room == 0 {
+            return Ok(None);
+        }
+        if !scan.insns.contains_key(&entry) {
+            return Ok(Some(true));
+        }
+        // After its last call, one that never returns seems to run on into what stands behind it.
+        let body = entry..if size == 0 { u64::MAX } else { entry.saturating_add(size) };
+        let inside = |a: u64| body.contains(&a) && scan.insns.contains_key(&a);
+        for (&a, &(len, flow)) in scan.insns.range(body.clone()) {
+            let mut import = None;
+            let mut goes_on = false;
+            match flow {
+                Flow::Return => return Ok(Some(true)),
+                Flow::Stop => {}
+                Flow::Next => {
+                    goes_on = true;
+                    // In 32-bit ARM code a return, or a jump through a register, can have a condition.
+                    let leaves = |i: Insn| i.kind == Kind::Branch || i.writes.iter().any(|w| w == "r15");
+                    if matches!(ctx.mode, Mode::A32 | Mode::T32) && ctx.img.decode(a, false).is_some_and(leaves) {
+                        return Ok(Some(true));
+                    }
+                }
+                Flow::Jump { target } | Flow::Cond { target } => {
+                    goes_on = matches!(flow, Flow::Cond { .. });
+                    import = ctx.stubs.get(&target);
+                    work.extend((import.is_none() && !inside(target)).then_some((target, 0)));
+                }
+                Flow::Call { target } => goes_on = !never.contains(&target) && !ctx.stubs.get(&target).is_some_and(|name| is_noreturn(name)),
+                Flow::IndirectCall { slot } => goes_on = !slot.and_then(|s| ctx.slots.get(&s)).is_some_and(|s| is_noreturn(&s.name)),
+                Flow::IndirectJump { slot } => {
+                    import = slot.and_then(|s| ctx.slots.get(&s)).map(|s| &s.name);
+                    let table = scan.jump_tables.iter().find(|t| t.site == a);
+                    if import.is_none() && table.is_none() {
+                        return Ok(Some(true));
+                    }
+                    work.extend(table.iter().flat_map(|t| &t.targets).filter(|t| !inside(**t)).map(|&t| (t, 0)));
+                }
+            }
+            // Reading stopped inside the body: at bytes that are no known instruction, or at the limit.
+            let next = a.saturating_add(u64::from(len));
+            let unread = goes_on && body.contains(&next) && !scan.insns.contains_key(&next) && !known.contains(&next) && ctx.img.is_exec(next);
+            if unread || import.is_some_and(|name| !is_noreturn(name)) {
+                return Ok(Some(true));
+            }
+        }
+    }
+    Ok(Some(false))
 }
 
 /// Clear the ARM interworking Thumb bit (`addr | 1`) when analysing Thumb (`Mode::T32`) code,
@@ -260,16 +418,23 @@ fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
 
 struct Scan {
     insns: BTreeMap<u64, (u32, Flow)>,
+    /// Where instructions the decoder doesn't know are.
+    undecoded: BTreeSet<u64>,
     leaders: BTreeSet<u64>,
     calls: Vec<CallSite>,
     xrefs: Vec<Xref>,
     jump_tables: Vec<JumpTable>,
-    tails: Vec<u64>,
+    /// (where it leaves, where to)
+    tails: Vec<(u64, u64)>,
     code_ptrs: Vec<u64>,
     truncated: bool,
     unresolved: u32,
     thunk_of: Option<String>,
+    /// Returns and indirect jumps that run only under a condition.
+    skippable: BTreeSet<u64>,
     returns: bool,
+    /// Addresses a computed jump counts from: not entries, though the code takes them.
+    jump_bases: BTreeSet<u64>,
 }
 
 struct Ctx<'a> {
@@ -279,6 +444,10 @@ struct Ctx<'a> {
     slots: &'a BTreeMap<u64, SlotInfo>,
     stubs: &'a BTreeMap<u64, String>,
     sym_noreturn: &'a BTreeSet<u64>,
+    /// Where a further part of a listed function is.
+    parts: &'a BTreeSet<u64>,
+    /// See `address_fields`.
+    address_fields: Option<&'a BTreeSet<u64>>,
 }
 
 impl Program {
@@ -291,6 +460,16 @@ impl Program {
         let mut slots: BTreeMap<u64, SlotInfo> = BTreeMap::new();
         for s in &bin.import_slots {
             slots.entry(s.addr).or_insert(SlotInfo { name: s.name.clone(), library: s.library.clone(), kind: s.kind });
+        }
+        let (messages, every_message) = objc_stubs::messages(img, mode, &slots);
+        for m in &messages {
+            slots.entry(m.stub).or_insert(SlotInfo { name: m.name.clone(), library: m.library.clone(), kind: "stub" });
+        }
+        if !every_message {
+            limitations.push((
+                "objc_messages_incomplete".into(),
+                "some of the small functions this program sends Objective-C messages with couldn't be read; calls to them don't show the message".into(),
+            ));
         }
         ctl.progress(0.02, "finding strings");
         let strings = collect_strings(img, limits);
@@ -306,12 +485,8 @@ impl Program {
         }
         scan_plt(img, mode, &slots, &mut stubs);
         let clean = |a: u64| clean_code_addr(mode, a);
-        let mut sym_noreturn = BTreeSet::new();
-        for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function) {
-            if is_noreturn(&s.name) {
-                sym_noreturn.insert(clean(s.addr));
-            }
-        }
+        // Filled below, once the entries that end a body are known.
+        let sym_noreturn = BTreeSet::new();
         // Seeds.
         let mut seeds: Vec<(u64, &'static str)> = Vec::new();
         if let Some(e) = bin.entry {
@@ -356,7 +531,15 @@ impl Program {
                 }
             }
         }
-        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn };
+        let all_parts: BTreeSet<u64> = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a)).collect();
+        let fields = address_fields(bin);
+        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn, parts: &all_parts, address_fields: fields.as_ref() };
+        // Where the file lists every function of a section, any other address there is not one.
+        let listed: BTreeSet<u64> = if bin.function_starts_complete { bin.function_starts.iter().map(|&f| clean(f)).collect() } else { BTreeSet::new() };
+        let may_start = |a: u64| {
+            let section = |s: &craft_anything_formats::Section| listed.range(s.addr..s.addr.saturating_add(s.size)).next().is_some();
+            listed.is_empty() || listed.contains(&a) || !bin.section_at(a).is_some_and(section)
+        };
         let mut known: BTreeSet<u64> = BTreeSet::new();
         let mut queue: VecDeque<(u64, &'static str)> = VecDeque::new();
         for (a, src) in seeds {
@@ -364,6 +547,8 @@ impl Program {
                 queue.push_back((a, src));
             }
         }
+        let sym_noreturn = own_noreturn(&ctx, &known, ctl)?;
+        let ctx = Ctx { sym_noreturn: &sym_noreturn, ..ctx };
         struct XrefSlot {
             entry: u64,
             xrefs: Vec<Xref>,
@@ -377,8 +562,14 @@ impl Program {
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
-        for round in 0..2 {
-            while let Some((entry, src)) = queue.pop_front() {
+        let mut parts = all_parts.iter().copied();
+        let mut looked_again = 0usize;
+        for round in 0.. {
+            loop {
+                // A part belongs to its function. One that isn't reached from there, as when a
+                // switch isn't resolved, is listed on its own.
+                let next = queue.pop_front().or_else(|| parts.find(|&a| !is_covered(&covered, a) && known.insert(a)).map(|a| (a, "function_starts")));
+                let Some((entry, src)) = next else { break };
                 if functions.len().is_multiple_of(64) {
                     if ctl.cancelled() {
                         return Err(DisasmError::Cancelled);
@@ -404,21 +595,21 @@ impl Program {
                         queue.push_back((t, "call"));
                     }
                 }
-                for &t in &scan.tails {
+                for &(_, t) in &scan.tails {
                     if img.is_exec(t) && known.insert(t) {
                         queue.push_back((t, "call"));
                     }
                 }
                 for &raw_p in &scan.code_ptrs {
                     let p = clean(raw_p);
-                    if !scan.insns.contains_key(&p) && p % mode.align() == 0 && known.insert(p) {
+                    if !scan.insns.contains_key(&p) && !scan.jump_bases.contains(&raw_p) && p % mode.align() == 0 && may_start(p) && known.insert(p) {
                         queue.push_back((p, "code_pointer"));
                     }
                 }
                 let room = limits.max_xrefs.saturating_sub(total_xrefs);
                 let (f, xrefs, clipped) = build_function(entry, src, scan, room);
                 for b in &f.blocks {
-                    covered.insert(b.start, b.end);
+                    cover(&mut covered, b);
                 }
                 total_xrefs += xrefs.len();
                 let idx = xref_slots.len();
@@ -426,30 +617,65 @@ impl Program {
                 xref_slots.push(XrefSlot { entry, xrefs, clipped });
                 functions.insert(entry, f);
             }
-            if round == 0 && limits.scan_prologues && !hit_function_cap && !hit_insn_cap {
+            if hit_function_cap || hit_insn_cap {
+                break;
+            }
+            if round == 0 && limits.scan_prologues {
                 if ctl.cancelled() {
                     return Err(DisasmError::Cancelled);
                 }
                 ctl.progress(0.9, "scanning for functions nothing calls");
                 for a in prologue_scan(img, mode, &covered) {
-                    if known.insert(a) {
+                    if may_start(a) && known.insert(a) {
                         queue.push_back((a, "prologue"));
                     }
+                }
+            }
+            if round > 0 {
+                if all_parts.is_empty() {
+                    break;
+                }
+                // Only a table read past its end may have led to a part, or to where a jump goes.
+                // The scan below leaves that out, so go on with what no function holds then. Each
+                // round finds at least one more, and all of them together may look at as much as
+                // the first scan.
+                covered.clear();
+                looked_again += all_parts.len();
+                let mut tails = Vec::new();
+                for f in functions.values() {
+                    if looked_again >= limits.max_total_insns {
+                        hit_insn_cap = true;
+                        break;
+                    }
+                    if overran(f, &known) {
+                        if ctl.cancelled() {
+                            return Err(DisasmError::Cancelled);
+                        }
+                        let (now, ..) = build_function(f.entry, f.discovered_by, scan_function(&ctx, f.entry, &known), 0);
+                        looked_again += now.insn_count as usize;
+                        now.blocks.iter().for_each(|b| cover(&mut covered, b));
+                        tails.extend(now.tail_calls);
+                    } else {
+                        looked_again += f.blocks.len();
+                        f.blocks.iter().for_each(|b| cover(&mut covered, b));
+                    }
+                }
+                if hit_insn_cap {
+                    break;
+                }
+                let lost = |&t: &u64| img.is_exec(t) && !is_covered(&covered, t) && known.insert(t);
+                queue.extend(tails.into_iter().filter(lost).map(|t| (t, "call")));
+                parts = all_parts.iter().copied();
+                if queue.is_empty() && !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
+                    break;
                 }
             }
         }
         // A function scanned before a later-found entry was known may have run on into it, or read
         // a switch table past its end into the next function; scan those again now that every
         // entry is known, so each keeps only its own body.
-        let overran: Vec<(usize, &'static str)> = functions
-            .values()
-            .filter(|f| {
-                let next = known.range(f.entry.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
-                f.blocks.iter().any(|b| known.range(b.start..b.end.max(b.start)).any(|&k| k != f.entry) || (!f.jump_tables.is_empty() && b.start >= next))
-                    || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
-            })
-            .filter_map(|f| xref_slot_of.get(&f.entry).map(|&idx| (idx, f.discovered_by)))
-            .collect();
+        let overran: Vec<(usize, &'static str)> =
+            functions.values().filter(|f| overran(f, &known)).filter_map(|f| xref_slot_of.get(&f.entry).map(|&idx| (idx, f.discovered_by))).collect();
         // Release all overran slots first, then reconcile overran rescans and clipped-slot
         // refills in a single discovery-order pass so later rescans never jump ahead of earlier
         // clipped slots for freed budget.
@@ -499,6 +725,9 @@ impl Program {
         for slot in xref_slots {
             all_xrefs.extend(slot.xrefs);
         }
+        // A message stub loads its selector through a slot; the text it uses is the selector's.
+        let room = limits.max_xrefs.saturating_sub(all_xrefs.len());
+        all_xrefs.extend(messages.iter().take(room).map(|m| Xref { from: m.load, to: m.selector, kind: XrefKind::Data }));
         if hit_function_cap {
             limitations.push((
                 "function_limit".into(),
@@ -592,6 +821,7 @@ impl Program {
                 format!("{} indirect jumps could not be resolved; code they reach may be missing", stats.unresolved_indirect_jumps),
             ));
         }
+        limitations.extend(undecoded_in(functions.values()));
         if stats.truncated_functions > 0 {
             limitations.push(("functions_truncated".into(), format!("{} functions hit the per-function instruction limit", stats.truncated_functions)));
         }
@@ -616,6 +846,7 @@ impl Program {
             block_index,
             name_index,
             symbol_noreturn: sym_noreturn,
+            stubs,
         })
     }
 
@@ -623,6 +854,11 @@ impl Program {
     /// list (and everything derived from it) is incomplete.
     pub fn discovery_capped(&self) -> bool {
         self.limitations.iter().any(|(c, _)| c == "function_limit" || c == "instruction_limit")
+    }
+
+    /// (code, message) when instructions of any function couldn't be read.
+    pub fn undecoded_limitation(&self) -> Option<&(String, String)> {
+        self.limitations.iter().find(|(code, _)| code == UNDECODED)
     }
 
     /// The same known targets used to stop function scanning, independent of call conditions.
@@ -694,8 +930,14 @@ impl Program {
             };
             out.push(Callee { site: c.site, target: c.target, name, import: c.import.is_some(), indirect: c.indirect && c.import.is_none() });
         }
-        for &t in &f.tail_calls {
-            out.push(Callee { site: f.end, target: Some(t), name: self.name_at(t), import: false, indirect: false });
+        for (&t, &site) in f.tail_calls.iter().zip(&f.tail_sites) {
+            out.push(Callee { site, target: Some(t), name: self.name_at(t), import: false, indirect: false });
+        }
+        // A jump to the stub of an import calls the import, as a call to the stub does.
+        for c in out.iter_mut().skip(f.calls.len()) {
+            if let Some(import) = c.target.and_then(|t| self.stubs.get(&t)) {
+                (c.name, c.import) = (Some(import.clone()), true);
+            }
         }
         out
     }
@@ -703,6 +945,7 @@ impl Program {
     /// Every instruction of a function, in address order, with the given formatting.
     pub fn instructions(&self, img: &Image, f: &Function, fmt: bool) -> Vec<Insn> {
         let mut out = Vec::new();
+        let mut it = crate::decode::ItBlock::default();
         for b in &f.blocks {
             let mut consts = ArmConsts::default();
             let mut a = b.start;
@@ -710,6 +953,9 @@ impl Program {
                 let Some(mut i) = img.decode(a, fmt) else { break };
                 if self.mode == Mode::A64 {
                     consts.apply(&mut i);
+                }
+                if self.mode == Mode::T32 {
+                    it.apply(&mut i);
                 }
                 a = i.end();
                 if i.len == 0 {
@@ -832,9 +1078,10 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
         let mut a = s.addr;
         let end = s.addr.saturating_add(s.size.min(4 << 20));
         let mut consts = ArmConsts::default();
+        let mut it = crate::decode::ItBlock::default();
         let mut stub_start = a;
         while a < end {
-            let Some(mut i) = img.decode(a, false) else {
+            let Some(mut i) = img.decode(a, false).filter(|i| i.kind != Kind::Undecoded) else {
                 // At the top of the address space the step would wrap to 0 and walk it all again.
                 let Some(next) = a.checked_add(mode.align().max(1)) else { break };
                 a = next;
@@ -844,7 +1091,12 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
             if mode == Mode::A64 {
                 consts.apply(&mut i);
             }
-            if let Flow::IndirectJump { slot: Some(slot) } = i.flow {
+            if mode == Mode::T32 {
+                it.apply(&mut i);
+            }
+            if i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. }) {
+                // Skipped, it goes on to the next instruction: no stub ends here.
+            } else if let Flow::IndirectJump { slot: Some(slot) } = i.flow {
                 if let Some(si) = slots.get(&slot) {
                     let start = if s.name.starts_with(".plt") && mode.is_x86() { a & !0xf } else { stub_start };
                     stubs.entry(start.max(s.addr)).or_insert_with(|| si.name.clone());
@@ -860,10 +1112,103 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
     }
 }
 
+/// Where the code of an image that can be moved holds addresses: the fields its relocations cover.
+/// Any other number in such code is only a number, even when the image has code at that address.
+/// `None` when numbers have to be taken for addresses.
+fn address_fields(bin: &craft_anything_formats::Binary) -> Option<BTreeSet<u64>> {
+    // A core file holds a program where it was loaded, with the addresses in place.
+    let stays = bin.kind == "core" || bin.kind == "executable" && bin.mitigations.pie != Some(true);
+    // PE relocations aren't in `relocations`, and 32-bit PE code does hold addresses as numbers.
+    let moved = matches!(bin.format, Format::Elf | Format::MachO) && !stays;
+    (moved && bin.relocations.len() == bin.relocation_count).then(|| bin.relocations.iter().map(|r| r.addr).collect())
+}
+
+/// `r` is only written in the instruction as a number, in an image whose code holds no address there.
+fn is_plain_number(ctx: &Ctx<'_>, ins: &Insn, r: u64) -> bool {
+    let Some(fields) = ctx.address_fields else { return false };
+    let end = ins.addr.saturating_add(u64::from(ins.len));
+    // The number stands last. A relocation before it is the memory operand's.
+    let memory = ins.ops.iter().any(|o| matches!(o, Op::Mem(_)));
+    let number = if memory { end.saturating_sub(4) } else { ins.addr };
+    ctx.mode.is_x86()
+        && ins.ops.iter().any(|o| matches!(o, Op::Imm(v) if *v as u64 == r))
+        && !ins.ops.iter().any(|o| matches!(o, Op::Mem(m) if m.addr == Some(r)))
+        && fields.range(number..end).next().is_none()
+}
+
+/// What a register holds that a computed jump's target comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Base,
+    /// Which entry or case: a number, never an address.
+    Index,
+    /// An address the code reads from.
+    Table,
+}
+
+/// The addresses a computed jump's target is counted from, each with whether the code reads from it:
+/// a switch's table, or a block of the function. An address jumped to as it stands isn't one.
+fn jump_bases(ctx: &Ctx<'_>, recent: &VecDeque<Insn>, jmp: &Insn) -> Vec<(u64, bool)> {
+    let mut out = Vec::new();
+    let mut computed = false;
+    let mut from: BTreeMap<String, Part> = BTreeMap::new();
+    for i in std::iter::once(jmp).chain(recent.iter().rev()) {
+        let mut part = Part::Base;
+        if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
+            // These hold the call's result, not its arguments. Any other register that is used after a call
+            // was kept by the callee, as by the functions that compilers make of repeated code.
+            let results = match ctx.mode {
+                Mode::A64 => ["x0", "x1"],
+                Mode::A32 | Mode::T32 => ["r0", "r1"],
+                _ => ["rax", "rdx"],
+            };
+            from.retain(|r, _| !results.contains(&r.as_str()));
+        }
+        if i.addr != jmp.addr {
+            let Some(written) = i.writes.iter().filter_map(|w| from.remove(w)).last() else { continue };
+            part = written;
+            let refs: Vec<u64> = i.refs.iter().copied().filter(|&r| !is_plain_number(ctx, i, r)).collect();
+            if !refs.is_empty() {
+                if computed && part != Part::Index && matches!(i.kind, Kind::Lea | Kind::Mov | Kind::Adr | Kind::Add) {
+                    out.extend(refs.into_iter().map(|r| (r, part == Part::Table)));
+                }
+                continue;
+            }
+        }
+        for r in &i.reads {
+            from.entry(r.clone()).and_modify(|p| *p = if *p == Part::Table { *p } else { part }).or_insert(part);
+        }
+        for (k, o) in i.ops.iter().enumerate() {
+            match o {
+                Op::Mem(m) => {
+                    // Unscaled, either of the two registers can hold the address.
+                    if let Some(index) = &m.index {
+                        computed = true;
+                        let scaled = m.scale > 1 || m.index_shift.is_some();
+                        let unscaled = if i.kind == Kind::Lea { part } else { Part::Table };
+                        from.insert(canonical_reg(index), if scaled { Part::Index } else { unscaled });
+                    }
+                    if let Some(base) = m.base.as_ref().filter(|_| i.kind != Kind::Lea) {
+                        from.insert(canonical_reg(base), Part::Table);
+                    }
+                }
+                Op::Shifted { reg, .. } if i.kind == Kind::Add => {
+                    computed = true;
+                    from.insert(canonical_reg(reg), Part::Index);
+                }
+                Op::Reg(_) if i.kind == Kind::Add && k + 1 == i.ops.len() => computed = true,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let img = ctx.img;
     let mut sc = Scan {
         insns: BTreeMap::new(),
+        undecoded: BTreeSet::new(),
         leaders: BTreeSet::new(),
         calls: Vec::new(),
         xrefs: Vec::new(),
@@ -873,19 +1218,44 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         truncated: false,
         unresolved: 0,
         thunk_of: None,
+        skippable: BTreeSet::new(),
         returns: false,
+        jump_bases: BTreeSet::new(),
     };
     sc.leaders.insert(entry);
+    // Instructions the decoder doesn't know that lead to no code of this function: padding or data.
+    let mut data: BTreeSet<u64> = BTreeSet::new();
+    // What the function's own instructions load from beside the code.
+    let mut literals: BTreeSet<u64> = BTreeSet::new();
     let mut work = vec![entry];
     let mut consts = ArmConsts::default();
     let mut recent: VecDeque<Insn> = VecDeque::new();
+    let mut it = crate::decode::ItBlock::default();
     let first = first_real(img, entry);
+    // Where each branch leads to and where it stands, for the switches of arm64 and of Visual C++.
+    let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut proofs = Vec::new();
+    // The check and the jump of each switch of Visual C++.
+    let mut checks: Vec<(u64, u64)> = Vec::new();
+    let visual_cpp = ctx.mode == Mode::X64 && img.bin.format == Format::Pe;
     while let Some(start) = work.pop() {
         let mut a = start;
+        // Instructions the decoder doesn't know (true), and padding behind them. The address is what only
+        // that one loads.
+        let mut gap: Vec<(u64, bool, Option<u64>)> = Vec::new();
         recent.clear();
         consts.reset();
         loop {
             if sc.insns.contains_key(&a) {
+                sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
+                break;
+            }
+            if data.contains(&a) {
+                // Another way to it, which stops here.
+                gap.push((a, true, None));
+                break;
+            }
+            if a != start && literals.contains(&a) {
                 break;
             }
             if sc.insns.len() >= ctx.limits.max_insns_per_function {
@@ -893,20 +1263,53 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 break;
             }
             if a != entry && a != start && known.contains(&a) && !sc.leaders.contains(&a) {
+                if !gap.is_empty() {
+                    break;
+                }
                 // Fell through into another function's entry: treat as a tail.
-                sc.tails.push(a);
+                sc.tails.push((recent.back().map_or(start, |i| i.addr), a));
                 break;
             }
             if !img.is_exec(a) {
                 break;
             }
-            let Some(mut ins) = img.decode(a, false) else { break };
+            // Behind padding stands another function, though nothing names it.
+            if !gap.is_empty() && img.read(a, 4).is_some_and(|code| arm_prologue(ctx.mode, code)) {
+                break;
+            }
+            let decoded = img.decode(a, false);
+            if let Some(i) = decoded.as_ref().filter(|i| i.kind != Kind::Undecoded) {
+                let behind = !gap.is_empty() || !sc.undecoded.is_empty();
+                if behind && i.end() <= a {
+                    // Code doesn't go on to the last address.
+                    break;
+                }
+                if !gap.is_empty() && may_be_padding(i) {
+                    gap.push((a, false, None));
+                } else {
+                    sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
+                }
+            } else if gap.len() < MAX_UNDECODED_RUN && may_hold_code(img, ctx.mode, a) {
+                gap.push((a, true, None));
+            } else {
+                break;
+            }
+            let Some(mut ins) = decoded else { break };
+            if let Some(literal) = literal_read(ctx.mode, &ins)
+                && literals.insert(literal)
+                && let Some(last) = gap.last_mut()
+            {
+                last.2 = Some(literal);
+            }
             if ctx.mode == Mode::A64 {
                 consts.apply(&mut ins);
             }
+            if ctx.mode == Mode::T32 {
+                it.apply(&mut ins);
+            }
             sc.insns.insert(a, (ins.len, ins.flow));
             for &r in &ins.refs {
-                if img.is_mapped(r) {
+                if img.is_mapped(r) && !is_plain_number(ctx, &ins, r) {
                     let kind = if ctx.slots.contains_key(&r) { XrefKind::Import } else { XrefKind::Data };
                     sc.xrefs.push(Xref { from: a, to: r, kind });
                     if matches!(ins.kind, Kind::Lea | Kind::Mov | Kind::Push | Kind::Adr | Kind::Add) && img.is_exec(r) && !ctx.slots.contains_key(&r) {
@@ -915,6 +1318,30 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 }
             }
             let next = ins.end();
+            // The table of an arm64 or Visual C++ switch, and whether the check in front of the jump says that these are
+            // all of its cases.
+            let mut switch = None;
+            let mut cases_missing = false;
+            if ctx.mode == Mode::A64 || visual_cpp {
+                if let Flow::Jump { target } | Flow::Cond { target } = ins.flow {
+                    branches.insert((target, a));
+                }
+                // Real cases are code of their own, so more references than instructions come from a made-up file.
+                if ins.flow == (Flow::IndirectJump { slot: None }) && sc.xrefs.len() < ctx.limits.max_insns_per_function {
+                    if visual_cpp {
+                        if let Some((jt, check)) = image_base_table(img, &recent, &ins) {
+                            let whole = matches!(check, Some((_, true)));
+                            cases_missing = check.is_some() && !whole;
+                            checks.extend(check.filter(|_| whole).map(|(check, _)| (check, a)));
+                            switch = Some((jt, whole));
+                        }
+                    } else if let Some((jt, proof)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins) {
+                        branches.extend(jt.targets.iter().map(|&t| (t, a)));
+                        switch = Some((jt, true));
+                        proofs.push(proof);
+                    }
+                }
+            }
             match ins.flow {
                 Flow::Next => {}
                 Flow::Jump { target } => {
@@ -926,9 +1353,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     // reached another way, leaves it: a tail call to a function nothing else
                     // names (a stripped program's `frame_dummy` jumping to `register_tm_clones`,
                     // or a jump to a `.cold` part). Its target is analysed as a function of its own.
-                    let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target);
+                    // The exception table tells of parts, which stay with it.
+                    let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target) && !ctx.parts.contains(&target);
                     if target != entry && (known.contains(&target) || !img.is_exec(target) || below) {
-                        sc.tails.push(target);
+                        sc.tails.push((a, target));
                     } else {
                         sc.leaders.insert(target);
                         work.push(target);
@@ -940,7 +1368,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     sc.leaders.insert(next);
                     // A branch to another function's entry is a conditional tail call, not this body.
                     if target != entry && known.contains(&target) {
-                        sc.tails.push(target);
+                        sc.tails.push((a, target));
                     } else {
                         sc.leaders.insert(target);
                         work.push(target);
@@ -967,41 +1395,64 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     }
                 }
                 Flow::IndirectJump { slot } => {
+                    // The known function starts around the jump. A switch stays between them.
+                    let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
+                    let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+                    let bases = jump_bases(ctx, &recent, &ins);
+                    sc.jump_bases.extend(bases.iter().map(|&(base, _)| base));
                     if let Some(si) = slot.and_then(|s| ctx.slots.get(&s)) {
-                        if a == first {
+                        if a == first && ins.cond.is_none() {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
-                    } else if let Some(mut jt) = jump_table(img, &recent, &ins) {
+                    } else if let Some((mut jt, whole)) = switch.or_else(|| Some((jump_table(img, &recent, &ins)?, false))) {
                         // A switch stays inside its own function: entries outside the known
-                        // function starts around the jump were read past the table's end.
-                        let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
-                        let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
-                        jt.targets.retain(|&t| t >= lo && t < hi);
+                        // function starts around the jump were read past the table's end. With a
+                        // check in front every entry is a case, wherever the compiler put it.
+                        if !whole {
+                            jt.targets.retain(|&t| t >= lo && t < hi);
+                        }
+                        if visual_cpp {
+                            branches.extend(jt.targets.iter().map(|&t| (t, a)));
+                        }
                         for &t in &jt.targets {
                             sc.xrefs.push(Xref { from: a, to: t, kind: XrefKind::Jump });
                             // A table entry on another function's entry is a tail (or the table was
                             // read past its end): never this function's body.
                             if t != entry && known.contains(&t) {
-                                sc.tails.push(t);
+                                sc.tails.push((a, t));
                             } else {
                                 sc.leaders.insert(t);
                                 work.push(t);
                             }
                         }
-                        if jt.targets.is_empty() {
+                        if jt.targets.is_empty() || cases_missing {
                             sc.unresolved += 1;
-                        } else {
+                        }
+                        if !jt.targets.is_empty() {
                             sc.jump_tables.push(jt);
                         }
                     } else {
                         sc.unresolved += 1;
+                        // The block the distances count from is one of the cases, unless it is another function.
+                        for (base, read) in bases {
+                            if !read && base >= lo && base < hi && !known.contains(&base) && !sc.insns.contains_key(&base) {
+                                sc.leaders.insert(base);
+                                work.push(base);
+                            }
+                        }
                     }
-                    break;
+                    if ins.cond.is_none() {
+                        break;
+                    }
+                    sc.skippable.insert(a);
                 }
                 Flow::Return => {
                     sc.returns = true;
-                    break;
+                    if ins.cond.is_none() {
+                        break;
+                    }
+                    sc.skippable.insert(a);
                 }
                 Flow::Stop => break,
             }
@@ -1014,7 +1465,33 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             a = next;
         }
+        // Only the first counts: it says where reading stopped.
+        sc.undecoded.extend(gap.first().map(|g| g.0));
+        // What looked like loads there wasn't.
+        while let (Some(x), Some(first), Some(last)) = (sc.xrefs.last(), gap.first(), gap.last())
+            && (first.0..=last.0).contains(&x.from)
+        {
+            sc.xrefs.pop();
+        }
+        for (a, unknown, literal) in gap {
+            sc.insns.remove(&a);
+            if let Some(literal) = literal {
+                literals.remove(&literal);
+            }
+            if unknown {
+                data.insert(a);
+            }
+        }
     }
+    // The code reads from the one address and counts from the other: they are no functions.
+    let data: BTreeSet<u64> = proofs.iter().flat_map(|p| p.data).collect();
+    sc.code_ptrs.retain(|p| !data.contains(p));
+    let mut steps = sc.insns.len().saturating_mul(8);
+    sc.unresolved += proofs.iter().filter(|p| !p.holds(img, entry, &sc.insns, &branches, &mut steps)).count() as u32;
+    // When a branch leads to between the check of a switch and its jump, the check says nothing about the values that come
+    // that way. The cases it lets through stay, but there may be more.
+    let entered = |&&(check, jmp): &&(u64, u64)| branches.range((check + 1, 0)..=(jmp, u64::MAX)).next().is_some();
+    sc.unresolved += checks.iter().filter(entered).count() as u32;
     sc
 }
 
@@ -1024,6 +1501,31 @@ fn first_real(img: &Image, entry: u64) -> u64 {
         Some(i) if i.kind == Kind::Nop => i.end(),
         _ => entry,
     }
+}
+
+/// Where an ARM instruction loads a literal from, which is data and not code.
+fn literal_read(mode: Mode, i: &Insn) -> Option<u64> {
+    match mode {
+        Mode::A64 if i.kind == Kind::Load => i.ops.iter().find_map(|o| if let Op::Addr(a) = o { Some(*a) } else { None }),
+        Mode::A32 | Mode::T32 => i.refs.first().copied(),
+        _ => None,
+    }
+}
+
+/// Whether an instruction changes nothing, as those between two functions do (`nop`, `mov r0, r0`).
+fn may_be_padding(i: &Insn) -> bool {
+    match (i.kind, i.ops.as_slice()) {
+        (Kind::Nop, _) => true,
+        (Kind::Other, []) => i.flow == Flow::Next && i.writes.is_empty(),
+        (Kind::Mov, [to, from]) => to == from,
+        _ => false,
+    }
+}
+
+/// Whether bytes that aren't a known instruction can still be one. A file's headers can be mapped
+/// with its code, and a wrong stub size leads between instructions.
+fn may_hold_code(img: &Image, mode: Mode, a: u64) -> bool {
+    a.is_multiple_of(mode.align()) && (img.bin.sections.is_empty() || img.bin.section_at(a).is_some())
 }
 
 /// Recover a jump table for an indirect jump, from the instructions just before it.
@@ -1064,6 +1566,88 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         return None;
     }
     read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64))
+}
+
+/// A `switch` as Visual C++ writes it for x64: `mov ecx, [rdx + rax*4 + T]; add rcx, rdx; jmp rcx`. `rdx` holds the image
+/// base, and T and the entries count from there. When many values share a case, a table of bytes in front of it says
+/// which entry each value takes: `movzx eax, byte [rdx + rax + I]`. With a check in front that limits the value, also says
+/// where that stands, and whether these are all the cases that it lets through.
+fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<(JumpTable, Option<(u64, bool)>)> {
+    let base = img.bin.image_base;
+    let at = |rva: i64| u64::try_from(rva).ok().and_then(|r| base.checked_add(r));
+    let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
+    // Whether it's all of a register, not only `cl` or `cx`. `ecx` counts: writing it clears the rest.
+    let full = |i: &Insn, n: usize| matches!(i.ops.get(n), Some(Op::Reg(r)) if r.starts_with('e') || r.starts_with('r') && !r.ends_with(['w', 'l']));
+    // A function called may change the flags and the registers that it needn't keep.
+    let call = |i: &Insn| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
+    let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r) || call(i) && matches!(r, "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11");
+    // The last instruction before the `end`th that writes a register.
+    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, i)));
+    // How many values of a register reach the `end`th instruction, by the `cmp` and `ja` or the mask in front of it, and
+    // where that check stands.
+    let values = |mut r: String, end: usize| {
+        let mut above = false;
+        for i in recent.iter().take(end).rev() {
+            let own = full(i, 0) && reg(i, 0).as_ref() == Some(&r);
+            match (i.mnemonic.as_str(), i.ops.get(1)) {
+                (op @ ("cmp" | "and"), Some(Op::Imm(n @ 0..4096))) if own && (above || op == "and") => {
+                    return usize::try_from(n + 1).ok().map(|n| (n, i.addr));
+                }
+                ("mov" | "movsxd", Some(Op::Reg(from))) if own && full(i, 1) => r = canonical_reg(from),
+                ("cdqe", _) => {}
+                _ if writes(i, &r) => return None,
+                // The branch goes by the flags of the last instruction in front of it that sets them, and keeps no value
+                // away from the jump when it leads there itself.
+                _ => {
+                    let here = matches!(i.flow, Flow::Cond { target } if target > i.addr && target <= jmp.addr);
+                    above = i.cond.as_ref().map_or(above && !i.sets_flags && !call(i), |c| *c == crate::decode::Cond::Above && !here);
+                }
+            }
+        }
+        None
+    };
+
+    // Whether a register can hold the image base at the `end`th instruction: often it's set far in front.
+    let is_base =
+        |r: &str, end: usize| writer(r, end).is_none_or(|(_, i)| matches!(i.ops.get(1), Some(Op::Mem(m)) if i.kind == Kind::Lea && m.addr == Some(base)));
+
+    let to = reg(jmp, 0)?;
+    // `adc` is an addition too, but of one more when the last comparison says so, and `add ecx, edx` loses the upper half.
+    let (add, sum) = writer(&to, recent.len()).filter(|(_, i)| i.mnemonic == "add" && matches!(i.ops.first(), Some(Op::Reg(r)) if *r == to))?;
+    let other = reg(sum, 1)?;
+    // One of the two is the entry, the other holds the image base.
+    let (load, entry) = [(&to, &other), (&other, &to)].into_iter().filter(|(_, b)| is_base(b, add)).find_map(|(r, _)| {
+        let (n, i) = writer(r, add)?;
+        match i.ops.get(1) {
+            Some(Op::Mem(m)) if i.mnemonic == "mov" && m.size == 4 && m.scale == 4 && m.base.as_ref().is_some_and(|b| is_base(&canonical_reg(b), n)) => {
+                Some((n, m))
+            }
+            _ => None,
+        }
+    })?;
+    let index = canonical_reg(entry.index.as_deref()?);
+    // The entries that the values which reach the jump take, and where the check stands.
+    let taken = values(index.clone(), load).map(|(n, check)| ((0..n).collect(), check)).or_else(|| {
+        let (n, i) = writer(&index, load)?;
+        let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx" && full(i, 0)) else { return None };
+        let (one, two) = (canonical_reg(m.base.as_deref()?), canonical_reg(m.index.as_deref()?));
+        let (known, check) = [(&one, &two), (&two, &one)].into_iter().filter(|(b, _)| is_base(b, n)).find_map(|(_, value)| values(value.clone(), n))?;
+        let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && m.scale == 1 && b.len() == known)?;
+        Some((bytes.iter().map(|&b| usize::from(b)).collect::<BTreeSet<_>>(), check))
+    });
+    let table = at(entry.disp)?;
+    let case = |n: usize| {
+        let distance = img.read(table.checked_add(n as u64 * 4)?, 4)?.try_into().ok()?;
+        Some(base.wrapping_add(u64::from(u32::from_le_bytes(distance)))).filter(|&t| img.is_exec(t))
+    };
+    let mut targets: Vec<u64> = match &taken {
+        Some((entries, _)) => entries.iter().take(1024).map_while(|&n| case(n)).collect(),
+        None => (0..256).map_while(case).collect(),
+    };
+    let check = taken.map(|(entries, check)| (check, entries.len() == targets.len()));
+    targets.sort_unstable();
+    targets.dedup();
+    (!targets.is_empty()).then_some((JumpTable { site: jmp.addr, table, entry_size: 4, targets }, check))
 }
 
 fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode: impl Fn(u64) -> u64) -> Option<JumpTable> {
@@ -1128,6 +1712,10 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
             Flow::Return => (vec![], Term::Return),
             Flow::Stop => (vec![], Term::Stop),
         };
+        let mut succs = succs;
+        if sc.skippable.contains(&last) && contains(b.end) {
+            succs.push(b.end);
+        }
         b.succs = succs;
         b.term = term;
     };
@@ -1159,12 +1747,16 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
     let xrefs: Vec<Xref> = sc.xrefs.iter().take(xref_room).copied().collect();
     drop(sc.xrefs);
     let end = blocks.iter().map(|b| b.end).max().unwrap_or(entry);
+    let (tail_sites, tail_calls) = sc.tails.into_iter().unzip();
     let func = Function {
         entry,
         name: String::new(),
         name_source: "generated",
         discovered_by: src,
         insn_count: sc.insns.len() as u32,
+        undecoded: sc.undecoded.len() as u32,
+        first_undecoded: sc.undecoded.first().copied(),
+        stopped_at: sc.undecoded.iter().filter(|a| !sc.insns.contains_key(a)).copied().collect(),
         blocks,
         calls: sc.calls,
         end,
@@ -1172,10 +1764,34 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
         truncated: sc.truncated,
         jump_tables: sc.jump_tables,
         unresolved_indirect_jumps: sc.unresolved,
-        tail_calls: sc.tails,
+        tail_calls,
+        tail_sites,
         returns: sc.returns,
     };
     (func, xrefs, clipped)
+}
+
+/// Did `f` run on into a function that was found later, or read a switch table on into the next one?
+fn overran(f: &Function, known: &BTreeSet<u64>) -> bool {
+    let next = known.range(f.entry.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+    f.blocks.iter().any(|b| known.range(b.start..b.end.max(b.start)).any(|&k| k != f.entry) || (!f.jump_tables.is_empty() && b.start >= next))
+        || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
+}
+
+/// Adds a block to the code found so far: ranges from a start to the last address, none of which overlap. A block at the
+/// top of the address space ends at 0.
+fn cover(covered: &mut BTreeMap<u64, u64>, b: &Block) {
+    let (mut start, mut last) = (b.start, b.end.wrapping_sub(1));
+    while let Some((&s, &l)) = covered.range(..=last).next_back().filter(|(_, l)| **l >= start) {
+        covered.remove(&s);
+        (start, last) = (start.min(s), last.max(l));
+    }
+    covered.insert(start, last);
+}
+
+/// Whether the code found so far holds this address.
+fn is_covered(covered: &BTreeMap<u64, u64>, a: u64) -> bool {
+    covered.range(..=a).next_back().is_some_and(|(_, &last)| a <= last)
 }
 
 /// Addresses in executable gaps that start like a function.
@@ -1186,7 +1802,6 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         Mode::A64 | Mode::A32 => 4,
         _ => return out,
     };
-    let is_covered = |a: u64| covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end);
     // (start, bytes in the file) of each executable range: sections, or the segments when the file has none.
     let mut ranges: Vec<(u64, u64)> = img
         .bin
@@ -1203,7 +1818,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         let Some(mut a) = start.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
         let end = start.saturating_add(size);
         while a.checked_add(4).is_some_and(|e| e <= end) && out.len() < 200_000 {
-            if !is_covered(a)
+            if !is_covered(covered, a)
                 && let Some(b) = img.read(a, 8)
             {
                 let prev_ok = a == start || img.read(a - 1, 1).is_some_and(|p| matches!(p.first(), Some(0xc3 | 0xcc | 0x90 | 0x00 | 0xc2)));
@@ -1221,25 +1836,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
                     Mode::X32 => {
                         prev_ok && (b.starts_with(&[0x55, 0x89, 0xe5]) || b.starts_with(&[0x55, 0x8b, 0xec]) || b.starts_with(&[0x8b, 0xff, 0x55, 0x8b, 0xec]))
                     }
-                    Mode::A64 => {
-                        let w = u32::from_le_bytes([
-                            b.first().copied().unwrap_or(0),
-                            b.get(1).copied().unwrap_or(0),
-                            b.get(2).copied().unwrap_or(0),
-                            b.get(3).copied().unwrap_or(0),
-                        ]);
-                        (w & 0xffc0_7fff) == 0xa980_7bfd || w == 0xd503_233f || w == 0xd503_245f || (w & 0xff80_03ff) == 0xd100_03ff
-                    }
-                    Mode::A32 => {
-                        let w = u32::from_le_bytes([
-                            b.first().copied().unwrap_or(0),
-                            b.get(1).copied().unwrap_or(0),
-                            b.get(2).copied().unwrap_or(0),
-                            b.get(3).copied().unwrap_or(0),
-                        ]);
-                        (w & 0xffff_4000) == 0xe92d_4000 // push {…, lr}
-                    }
-                    _ => false,
+                    _ => arm_prologue(mode, b),
                 };
                 if hit {
                     out.push(a);
@@ -1251,6 +1848,16 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         }
     }
     out
+}
+
+/// Whether `code` starts the way compilers start an ARM function.
+fn arm_prologue(mode: Mode, code: &[u8]) -> bool {
+    let Some(w) = code.first_chunk().map(|w| u32::from_le_bytes(*w)) else { return false };
+    match mode {
+        Mode::A64 => (w & 0xffc0_7fff) == 0xa980_7bfd || w == 0xd503_233f || w == 0xd503_245f || (w & 0xff80_03ff) == 0xd100_03ff,
+        Mode::A32 => (w & 0xffff_4000) == 0xe92d_4000, // push {…, lr}
+        _ => false,
+    }
 }
 
 fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
@@ -1311,7 +1918,7 @@ fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slot
         if mode == Mode::A64 {
             consts.apply(&mut i);
         }
-        if i.writes.iter().any(|w| w == arg) {
+        if i.kind == Kind::Undecoded || i.writes.iter().any(|w| w == arg) {
             found = i.refs.iter().copied().find(|r| functions.contains_key(r));
         }
         a = i.end();
@@ -1611,6 +2218,124 @@ mod tests {
     }
 
     #[test]
+    fn a_function_the_compiler_split_is_one_function() {
+        // 0x1010: test eax,eax; jz 0x1020   0x1014 (part): jmp 0x1000   0x1020 (part): mov eax,2; jmp 0x1005
+        // 0x1000 (part): mov eax,1; ret     0x1030 (part nothing leads to): mov eax,3; ret
+        let mut code = vec![0xcc; 0x40];
+        code[..6].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
+        code[0x10..0x16].copy_from_slice(&[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0xea]);
+        code[0x20..0x27].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xeb, 0xde]);
+        code[0x30..0x36].copy_from_slice(&[0xb8, 3, 0, 0, 0, 0xc3]);
+        // A list that a caller makes can have any order.
+        let p = analyze_parts(code, vec![0x1010], vec![0x1030, 0x1020, 0x1014, 0x1000]);
+        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1010, 0x1030]);
+        let whole = p.functions.get(&0x1010).unwrap();
+        assert_eq!((whole.insn_count, whole.tail_calls.as_slice()), (7, [].as_slice()), "{:?}", whole.blocks);
+        assert_eq!(p.functions.get(&0x1030).map(|f| f.discovered_by), Some("function_starts"));
+    }
+
+    #[test]
+    fn a_part_only_a_table_read_past_its_end_leads_to_is_listed_on_its_own() {
+        // 0x1000: call 0x1080; jmp [rax*8 + 0x1100]   0x1010 and 0x108c: ret   0x1080: nop; ret   0x1088: jmp 0x108c
+        // The parts: 0x1090: jmp 0x1088   0x10a0: jmp 0x108c   0x10b0: jmp 0x1081
+        let mut code = vec![0xcc; 0x140];
+        code[..12].copy_from_slice(&[0xe8, 0x7b, 0, 0, 0, 0xff, 0x24, 0xc5, 0x00, 0x11, 0, 0]);
+        for (i, t) in [0x1010u64, 0x1090, 0x10a0, 0x10b0, 0].iter().enumerate() {
+            code[0x100 + i * 8..0x108 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        for (at, bytes) in [
+            (0x10, [0xc3, 0xcc]),
+            (0x80, [0x90, 0xc3]),
+            (0x88, [0xeb, 2]),
+            (0x8c, [0xc3, 0xcc]),
+            (0x90, [0xeb, 0xf6]),
+            (0xa0, [0xeb, 0xea]),
+            (0xb0, [0xeb, 0xcf]),
+        ] {
+            code[at..at + 2].copy_from_slice(&bytes);
+        }
+        let p = analyze_parts(code, vec![0x1000], vec![0x1090, 0x10a0, 0x10b0]);
+        // What the parts jump to is found as well, also inside a function that seemed to go on there.
+        let found: Vec<_> = p.functions.values().map(|f| (f.entry, f.insn_count)).collect();
+        assert_eq!(found, [(0x1000, 3), (0x1080, 1), (0x1081, 1), (0x1088, 1), (0x108c, 1), (0x1090, 1), (0x10a0, 1), (0x10b0, 1)]);
+    }
+
+    #[test]
+    fn no_part_is_lost_when_each_one_listed_cuts_the_table_shorter() {
+        // 0x1000: jmp [rax*8 + 0x1200]. Each of the 16 parts jumps to a `ret` in front of the one before it, and the
+        // table leads to all but the last. So with each part that is listed, one less stays with the switch.
+        let mut code = vec![0xcc; 0x300];
+        code[..7].copy_from_slice(&[0xff, 0x24, 0xc5, 0x00, 0x12, 0, 0]);
+        let parts: Vec<u64> = (0..16).map(|i| 0x1028 + i * 0x10).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let at = (part - 0x1000) as usize;
+            code[at - 8] = 0xc3;
+            code[at..at + 2].copy_from_slice(&[0xeb, 0xe6]);
+            code[0x200 + i * 8..0x208 + i * 8].copy_from_slice(&(if i < 15 { *part } else { 0 }).to_le_bytes());
+        }
+        code[0x10] = 0xc3;
+        let img = image_with_parts(code, vec![0x1000], parts.clone());
+        // Looking again takes no longer than the first look may, and it's said when that isn't enough: also when only
+        // the last look, which finds no more parts, is cut short.
+        for (max_total_insns, all, enough) in [(Limits::default().max_total_insns, true, true), (730, true, false), (200, false, false)] {
+            let p = Program::analyze(&img, &Limits { max_total_insns, ..Limits::default() }, &NoControl).unwrap();
+            let lost: Vec<_> = parts.iter().filter(|&&a| p.function_containing(a).is_none()).collect();
+            let said = p.limitations.iter().any(|(code, _)| code == "instruction_limit");
+            assert_eq!((lost.is_empty(), said), (all, !enough), "{lost:x?}: {:x?}", p.functions.keys().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn what_a_part_jumps_to_is_found_when_no_table_leads_there_any_more() {
+        // 0x1000: ret
+        // 0x1010, a part: test eax, eax; je 0x1030; call 0x1060; jmp [rax*8 + 0x1200]
+        // 0x1030: jmp 0x1080      0x1060: ret      0x1080: ret
+        // 0x1100: jmp 0x1010      0x1200, the table: 0x1060, 0x1080, 0
+        // The call makes a function of 0x1060, so the table has no case left, and only the jump leads to 0x1080.
+        let mut code = vec![0xcc; 0x218];
+        (code[0], code[0x60], code[0x80]) = (0xc3, 0xc3, 0xc3);
+        code[0x10..0x20].copy_from_slice(&[0x85, 0xc0, 0x74, 0x1c, 0xe8, 0x47, 0, 0, 0, 0xff, 0x24, 0xc5, 0, 0x12, 0, 0]);
+        code[0x30..0x32].copy_from_slice(&[0xeb, 0x4e]);
+        code[0x100..0x105].copy_from_slice(&[0xe9, 0x0b, 0xff, 0xff, 0xff]);
+        for (i, t) in [0x1060u64, 0x1080, 0].iter().enumerate() {
+            code[0x200 + i * 8..0x208 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        let check = |code: &[u8], found: &[u64]| {
+            let p = analyze_parts(code.to_vec(), vec![0x1000, 0x1100], vec![0x1010]);
+            assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), found);
+            let whole = p.functions.get(&0x1100).unwrap();
+            assert!(whole.contains(0x1030) && whole.tail_calls == [0x1080], "{whole:?}");
+        };
+        check(&code, &[0x1000, 0x1060, 0x1080, 0x1100]);
+        // 0x1060: call 0x1070; ret      0x1070: 16 nops, then the ret at 0x1080, which needs no function of its own.
+        code[0x60..0x66].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+        code[0x70..0x80].fill(0x90);
+        check(&code, &[0x1000, 0x1060, 0x1070, 0x1100]);
+    }
+
+    #[test]
+    fn a_part_stays_in_its_function_when_a_jump_leads_into_an_instruction_of_it() {
+        // 0x1000: jmp 0x1021      0x1020: mov eax, 0xc3 (a ret at 0x1021); 7 nops      0x102c, a part: ret
+        let mut code = vec![0xcc; 0x30];
+        code[..2].copy_from_slice(&[0xeb, 0x1f]);
+        code[0x20..0x2d].copy_from_slice(&[0xb8, 0xc3, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+        let p = analyze_parts(code, vec![0x1000, 0x1020], vec![0x102c]);
+        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1020]);
+        assert_eq!(p.functions.get(&0x1020).map(|f| f.insn_count), Some(9));
+    }
+
+    /// x86-64 code at 0x1000 with a list of functions and parts of functions.
+    fn image_with_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Image {
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x1000, code.len() as u64, 0);
+        (bin.entry, bin.function_starts, bin.function_parts) = (None, starts, parts);
+        Image::from_binary(Arc::from(code), bin)
+    }
+
+    fn analyze_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Program {
+        Program::analyze(&image_with_parts(code, starts, parts), &Limits::default(), &NoControl).unwrap()
+    }
+
+    #[test]
     fn a_reference_into_a_packed_string_starts_a_new_one() {
         // 0x1000: lea rax, [rip+0xe] (0x1015); ret       0x1010: "HelloWorld" (no terminator between)
         let mut code = vec![0u8; 0x20];
@@ -1620,6 +2345,176 @@ mod tests {
         let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
         let at = |a: u64| p.strings.iter().find(|s| s.addr == a).map(|s| s.text.as_str());
         assert_eq!((at(0x1010), at(0x1015)), (Some("Hello"), Some("World")), "{:?}", p.strings);
+    }
+
+    /// The targets of the `switch` that `code` ends with, at 0x1000 in a program for Windows whose
+    /// image base is 0x10000. The cases are `ret`s from 0x1080 on, the default is the one at 0x108f.
+    /// `entries` are at 0x1100, `bytes` at 0x1180, and another function starts at 0x10c0.
+    fn image_base_switch(code: &[u8], entries: &[u32], bytes: &[u8]) -> Vec<u64> {
+        image_base_switch_and_case(code, entries, bytes, &[]).0
+    }
+
+    /// The program for it, with `case` at 0x1080.
+    fn image_base_program(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Image, Program) {
+        let mut text = vec![0xcc; 0x200.max(0x100 + entries.len() * 4)];
+        text[..code.len()].copy_from_slice(code);
+        text[0x80..0xe0].fill(0xc3);
+        text[0x80..0x80 + case.len()].copy_from_slice(case);
+        for (i, t) in entries.iter().enumerate() {
+            text[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&t.to_le_bytes());
+        }
+        text[0x180..0x180 + bytes.len()].copy_from_slice(bytes);
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x11000, text.len() as u64, 0);
+        (bin.format, bin.image_base, bin.function_starts) = (Format::Pe, 0x10000, vec![0x110c0]);
+        let image = Image::from_binary(Arc::from(text), bin);
+        let p = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        (image, p)
+    }
+
+    /// The targets with `case`, and how many jumps count as unresolved.
+    fn image_base_switch_and_case(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Vec<u64>, u32) {
+        let (_, p) = image_base_program(code, entries, bytes, case);
+        let f = p.functions.get(&0x11000).unwrap();
+        let targets: Vec<u64> = f.jump_tables.iter().flat_map(|t| &t.targets).map(|t| t - 0x10000).collect();
+        assert!(targets.iter().all(|t| f.contains(t + 0x10000)), "{:?}", f.blocks);
+        (targets, f.unresolved_indirect_jumps)
+    }
+
+    /// `ja` to the default, the image base in `rdx`, and the jump: what the switches below share.
+    const JA: [u8; 6] = [0x0f, 0x87, 0x86, 0, 0, 0];
+    const JUMP: [u8; 12] = [0x8b, 0x8c, 0x82, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xd1, 0xff, 0xe1];
+
+    #[test]
+    fn a_visual_cpp_switch_has_the_cases_its_code_lets_through() {
+        // Entries of the next table follow, so one read too many shows.
+        let entries: Vec<u32> = (0x1080..0x1088).collect();
+        let cases = |n: u64| (0x1080..0x1080 + n).collect::<Vec<_>>();
+        let image_base = |at: u8| [0x48, 0x8d, 0x15, 0xf9 - at, 0xef, 0xff, 0xff];
+        let switch = |code: &[&[u8]]| image_base_switch(&code.concat(), &entries, &[1, 0, 1, 0, 7]);
+
+        // cmp ecx, 2; ja; movsxd rax, ecx
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &JUMP]), cases(3));
+        // The same, then cmp ecx, 1; je; mov eax, ecx: one value more is tested, not the range.
+        let one = [0x83, 0xf9, 1, 0x0f, 0x84, 0x7d, 0, 0, 0, 0x89, 0xc8];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &one, &image_base(20), &JUMP]), cases(3));
+        // cmp ecx, 3; ja; movsxd rax, ecx; movzx eax, byte [rdx + rax + 0x1180]: 1, 0, 1, 0
+        let look_up = [0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &JUMP]), cases(2));
+        // The same and cmp eax, 2; ja behind it: the program looks the number up itself, in a table of its own.
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &[0x83, 0xf8, 2, 0x77, 0x6d], &JUMP]), cases(3));
+        // cmp ecx, 2; ja; and the distance added to r8, which holds the image base too. If it holds the address of the
+        // table instead, it's another kind of table.
+        let other = |to: [u8; 4]| [&JUMP[..7], &[0x4c, 0x8d, 0x05], &to, &[0x4c, 0x01, 0xc1, 0xff, 0xe1]].concat();
+        let two = |to| switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &other(to)]);
+        assert_eq!(two([0xdf, 0xef, 0xff, 0xff]), cases(3));
+        assert_eq!(two([0xdf, 0, 0, 0]), cases(0));
+        // and ecx, 1; mov eax, [rdx + rcx*4 + 0x1100]; add rdx, rax; jmp rdx
+        let mask = [0x8b, 0x84, 0x8a, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xc2, 0xff, 0xe2];
+        assert_eq!(switch(&[&[0x83, 0xe1, 1], &image_base(3), &mask]), cases(2));
+        // cmp ebx, 2; ja; call; movsxd rax, ebx: the function called keeps `rbx`.
+        assert_eq!(switch(&[&[0x83, 0xfb, 2], &JA, &[0xe8, 0xb2, 0, 0, 0], &[0x48, 0x63, 0xc3], &image_base(17), &JUMP]), cases(3));
+        // cmp ecx, 2; ja, and a call between the load and the addition. The function called keeps `rbx` and `rsi`:
+        // lea rbx, [image base]; mov esi, [rbx + rax*4 + 0x1100]; call; add rsi, rbx; jmp rsi. But not `rdx` and `rcx`.
+        let copy = [0x48, 0x63, 0xc1];
+        let call = [0xe8, 0xa1, 0, 0, 0];
+        let load = [0x48, 0x8d, 0x1d, 0xed, 0xef, 0xff, 0xff, 0x8b, 0xb4, 0x83, 0, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &load, &call, &[0x48, 0x01, 0xde, 0xff, 0xe6]]), cases(3));
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], &call, &JUMP[7..]]), cases(0));
+        // adc rcx, rdx: one more than the entry says when a comparison left it so. add ecx, edx: without the upper half.
+        for sum in [&[0x48, 0x11, 0xd1][..], &[0x01, 0xd1]] {
+            assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], sum, &JUMP[10..]]), cases(0), "{sum:x?}");
+        }
+
+        // What doesn't limit the value: then every entry that leads somewhere counts.
+        let twice = [&look_up[..3], &[0x42], &look_up[4..]].concat();
+        let unknown: [(&str, Vec<u8>); 7] = [
+            ("cmp ecx, 1; cmp edx, 7; ja: a check of another value", [&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA[..], &copy, &image_base(15)].concat()),
+            ("cmp cl, 2; ja: the rest of ecx can be anything", [&[0x80, 0xf9, 2], &JA[..], &copy, &image_base(12)].concat()),
+            ("and cl, 1", [&[0x80, 0xe1, 1], &copy[..], &image_base(6)].concat()),
+            ("cmp ecx, 2; ja; call: the function called may change it", [&[0x83, 0xf9, 2], &JA[..], &[0xe8, 0xb2, 0, 0, 0], &copy, &image_base(17)].concat()),
+            (
+                "cmp ebx, 2; call; ja: the flags are of the function called",
+                [&[0x83, 0xfb, 2, 0xe8, 0xb8, 0, 0, 0, 0x0f, 0x87, 0x81, 0, 0, 0][..], &[0x48, 0x63, 0xc3], &image_base(17)].concat(),
+            ),
+            ("cmp ecx, 2; ja to the next instruction", [&[0x83, 0xf9, 2], &JA[..2], &[0; 4], &copy, &image_base(12)].concat()),
+            ("cmp ecx, 1; ja; movzx eax, byte [rdx + rax*2 + 0x1180]", [&[0x83, 0xf9, 1], &JA[..], &copy, &image_base(12), &twice].concat()),
+        ];
+        for (what, code) in unknown {
+            assert_eq!(switch(&[&code, &JUMP]), cases(8), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_way_around_the_check_of_a_visual_cpp_switch_is_said() {
+        // movsxd rax, ecx; lea rdx, [image base]
+        let copy = |at: u8| [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xf6 - at, 0xef, 0xff, 0xff];
+        // cmp ecx, 2; ja
+        let check = [&[0x83, 0xf9, 2], &JA[..], &copy(9), &JUMP].concat();
+        // test edx, edx; jz; cmp ecx, 2; ja: the first branch leads behind the second one.
+        let skipped = [&[0x85, 0xd2, 0x74, 9, 0x83, 0xf9, 2], &JA[..], &copy(13), &JUMP].concat();
+        for (how, code, first, case, unresolved) in [
+            ("a case that leads back to the check", &check, 0x1080, [0xe9, 0x7b, 0xff, 0xff, 0xff], 0),
+            ("a case that leads back behind the `ja`", &check, 0x1080, [0xe9, 0x84, 0xff, 0xff, 0xff], 1),
+            ("a case that is the instruction behind the `ja`", &check, 0x1009, [0xc3; 5], 1),
+            ("a branch over the check", &skipped, 0x1080, [0xc3; 5], 1),
+        ] {
+            let switch = image_base_switch_and_case(code, &[first, 0x1088, 0x1089, 0x108a], &[], &case);
+            assert_eq!(switch, (vec![u64::from(first), 0x1088, 0x1089], unresolved), "{how}");
+        }
+        // It is one jump, also when a case is missing as well.
+        let switch = image_base_switch_and_case(&check, &[0x1080, 0, 0x1089], &[], &[0xe9, 0x84, 0xff, 0xff, 0xff]);
+        assert_eq!(switch, (vec![0x1080], 1));
+    }
+
+    #[test]
+    fn a_visual_cpp_switch_that_lacks_a_case_says_so() {
+        let switch = |check: &[u8], look_up: &[u8], entries: &[u32], bytes: &[u8]| {
+            let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xf0 - check.len() as u8, 0xef, 0xff, 0xff];
+            image_base_switch_and_case(&[check, &JA, &load, look_up, &JUMP].concat(), entries, bytes, &[])
+        };
+        // cmp ecx, 1; ja; movzx eax, byte [rdx + rax + 0x1180]: the second entry leads nowhere, which matters when a value takes it.
+        let bytes = |b: &[u8]| switch(&[0x83, 0xf9, 1], &[0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0], &[0x1080, 0, 0x1082], b);
+        assert_eq!(bytes(&[0, 2]), (vec![0x1080, 0x1082], 0));
+        assert_eq!(bytes(&[0, 1]), (vec![0x1080], 1));
+        // cmp ecx, 2; ja: an entry that leads nowhere ends the table.
+        let plain = |entries: &[u32]| switch(&[0x83, 0xf9, 2], &[], entries, &[]);
+        assert_eq!(plain(&[0x1080, 0x1081, 0]), (vec![0x1080, 0x1081], 1));
+        assert_eq!(plain(&[0x1080, 0, 0x1082]), (vec![0x1080], 1));
+        // cmp ecx, 1023; ja and cmp ecx, 1024; ja: no more than 1024 entries are read.
+        let long = |last: u8, high: u8| switch(&[0x81, 0xf9, last, high, 0, 0], &[], &[0x1080; 1025], &[]);
+        assert_eq!((long(0xff, 3), long(0, 4)), ((vec![0x1080], 0), (vec![0x1080], 1)));
+    }
+
+    #[test]
+    fn a_case_behind_the_next_function_counts_when_the_number_of_cases_is_known() {
+        let entries = [0x1080, 0x1081, 0x10d0, 0];
+        let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff];
+        // cmp ecx, 2; ja
+        let known = [&[0x83, 0xf9, 2], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&known, &entries, &[]), [0x1080, 0x1081, 0x10d0]);
+        // cmp ecx, 3; ja: the fourth entry leads nowhere, so this isn't the whole table.
+        let short = [&[0x83, 0xf9, 3], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&short, &entries, &[]), [0x1080, 0x1081]);
+        // Nine bytes of `nop` instead: the table may as well have been read past its end, so nothing says that a case is
+        // missing. But a far entry isn't the end.
+        let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch_and_case(&unknown, &entries, &[], &[]), (vec![0x1080, 0x1081], 0));
+        assert_eq!(image_base_switch(&unknown, &[0x1080, 0x10d0, 0x1081, 0], &[]), [0x1080, 0x1081]);
+    }
+
+    /// The pseudo-C had the other cases only, as if they were all.
+    #[test]
+    fn a_case_that_is_another_functions_entry_is_in_the_pseudo_c() {
+        // cmp ecx, 2; ja: two cases here, or one, or none, and the function at 0x10c0.
+        let code = [&[0x83, 0xf9, 2], &JA[..], &[0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff], &JUMP].concat();
+        for entries in [[0x1080, 0x10c0, 0x1081], [0x1080, 0x10c0, 0x1080], [0x10c0; 3]] {
+            let (image, p) = image_base_program(&code, &entries, &[], &[]);
+            let c = crate::pseudo::lift(&image, &p, p.functions.get(&0x11000).unwrap(), &|_| None);
+            let (_, switch) = c.text.split_once("switch (rcx) {").unwrap_or_else(|| panic!("{}", c.text));
+            assert!(entries.iter().all(|t| switch.matches(&format!("case_{:x}:", t + 0x10000)).count() == 1), "{}", c.text);
+            assert!(switch.split_once("case_110c0:").unwrap().1.trim_start().starts_with("return sub_110c0(); /* tail call */\n"), "{}", c.text);
+            assert_eq!(c.calls, ["sub_110c0"]);
+        }
     }
 
     #[test]
@@ -1640,6 +2535,12 @@ mod tests {
         assert!(caller.blocks.iter().all(|b| b.end <= 0x1080), "{:?}", caller.blocks);
         assert_eq!(caller.jump_tables.first().map(|t| t.targets.clone()), Some(vec![0x1010, 0x1011]));
         assert_eq!(p.functions.get(&0x1080).map(|f| f.insn_count), Some(9));
+    }
+
+    fn analyze_uncancelled(img: &Image) {
+        if let Err(e) = Program::analyze(img, &Limits::default(), &NoControl) {
+            assert!(!matches!(e, DisasmError::Cancelled), "analysis reported cancellation without a cancel request");
+        }
     }
 
     #[test]
@@ -1667,11 +2568,23 @@ mod tests {
             for arch in [Arch::X86, Arch::X86_64, Arch::Arm, Arch::Aarch64, Arch::X86_16] {
                 for seed in 0..4 {
                     let mut img = Image::raw(Arc::from(tk::noise(seed, 64)), arch, base);
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                     img.bin.sections[0].name = ".plt".into();
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
+            // je (the last byte); call (the ret at 32), which this runs on into. Both that byte and the ret at
+            // 48 are given as parts of functions, and only the first one is reached.
+            let mut code = [0x90; 64];
+            code[..7].copy_from_slice(&[0x74, 61, 0xe8, 25, 0, 0, 0]);
+            for ret in [32, 48, 63] {
+                code[ret] = 0xc3;
+            }
+            let mut img = Image::raw(Arc::from(code.to_vec()), Arch::X86_64, base);
+            img.bin.function_parts = vec![base + 48, base + 63];
+            let found = Program::analyze(&img, &Limits::default(), &NoControl).unwrap().functions;
+            let found: Vec<u64> = found.into_keys().map(|entry| entry - base).collect();
+            assert_eq!(found, [0, 32, 48]);
             let _ = tx.send(());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "analysis at the top of the address space never ended");
@@ -1684,15 +2597,15 @@ mod tests {
         for sample in [elf, a64, tk::pe64(), tk::macho64()] {
             for m in tk::mutations(&sample) {
                 if let Ok(img) = Image::parse(Arc::from(m)) {
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
         }
         for seed in 0..16 {
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::X86_64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::Aarch64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
         }
         // WebAssembly bodies: truncated, bit-flipped and resized modules, and noise after the
         // header. No decoded operand or flow may keep the placeholder of an unresolved target.
@@ -1721,6 +2634,28 @@ mod tests {
                     assert!(!matches!(insn.flow, Flow::Jump { target: u64::MAX } | Flow::Cond { target: u64::MAX }), "{insn:?}");
                     let _ = insn.text();
                 }
+                let Ok(analysis) = crate::wasm::analyze_module(m, &limits, &NoControl) else { continue };
+                for graph in &analysis.functions {
+                    let Some(function) = analysis.code.function(graph.index) else { continue };
+                    let starts: Vec<u64> = graph.blocks.iter().map(|block| block.start).collect();
+                    let mut next_first = 0usize;
+                    for block in &graph.blocks {
+                        assert_eq!(block.first, next_first, "blocks must be contiguous and ordered: {block:?}");
+                        let end = block.first.checked_add(block.count).expect("block range overflows usize");
+                        assert!(end <= function.insns.len(), "block range outside the function: {block:?}");
+                        assert!(block.successors.iter().all(|successor| starts.contains(successor)), "successor is not a block start: {block:?}");
+                        next_first = end;
+                    }
+                    assert_eq!(next_first, function.insns.len(), "every operator belongs to exactly one block");
+                    for construct in &graph.constructs {
+                        assert!(function.insns.iter().any(|insn| insn.addr == construct.start), "construct outside the function: {construct:?}");
+                        for handler in &construct.handlers {
+                            if let Some(target) = handler.target {
+                                assert!(function.insns.iter().any(|insn| insn.addr == target), "handler target outside the function: {handler:?}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1731,6 +2666,7 @@ mod tests {
     fn build_function_releases_excess_scan_xref_capacity() {
         let make_scan = |n: usize| Scan {
             insns: BTreeMap::new(),
+            undecoded: BTreeSet::new(),
             leaders: BTreeSet::new(),
             calls: Vec::new(),
             xrefs: (0..n as u64).map(|i| Xref { from: 0x1000 + i * 4, to: 0x2000 + i * 4, kind: XrefKind::Call }).collect(),
@@ -1740,7 +2676,9 @@ mod tests {
             truncated: false,
             unresolved: 0,
             thunk_of: None,
+            skippable: BTreeSet::new(),
             returns: true,
+            jump_bases: BTreeSet::new(),
         };
         let (_, empty, clipped0) = build_function(0x1000, "test", make_scan(4096), 0);
         assert!(clipped0);

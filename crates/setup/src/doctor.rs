@@ -1,7 +1,7 @@
 //! `doctor`: read-only health checks for the install, app registrations, skills, engines and the
 //! MCP server itself.
 
-use crate::clients::{Format, Host, clients, entry_command, is_owned_entry};
+use crate::clients::{Format, Host, clients, command_keeping_args, entry_command, is_owned_entry};
 use crate::config;
 use crate::skill::{self, SkillState};
 use serde::{Deserialize, Serialize};
@@ -142,7 +142,7 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
                     .fix(format!("{setup_cmd} (replaces it)"))
             }
             Ok(Some(e)) => {
-                let desired = cli.as_ref().map(|p| c.desired_entry(&[p.display().to_string(), "mcp".into()]));
+                let desired = cli.as_ref().map(|p| c.desired_entry(&command_keeping_args(&[p.display().to_string(), "mcp".into()], &e)));
                 // The app starts a bare name from PATH, so look for it there (and in the usual
                 // install folders), not in doctor's own folder.
                 let program_ok = entry_command(&e).and_then(|v| v.into_iter().next()).is_some_and(|p| {
@@ -151,9 +151,10 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
                 });
                 if config::is_disabled(c, &text) {
                     Check::new(name, CheckStatus::Warn, format!("{} lists Craft Anything as disabled.", c.display)).fix(setup_cmd)
-                } else if config::entry_turned_off(c, &text) {
-                    Check::new(name, CheckStatus::Warn, format!("{} has Craft Anything turned off (enabled = false).", c.display))
-                        .fix(format!("Set enabled = true (or remove it) under [mcp_servers.craft-anything] in {}.", c.config.display()))
+                } else if let Some(setting) = config::entry_turned_off(c, &text) {
+                    let then = if program_ok { String::new() } else { format!(", then run {setup_cmd}") };
+                    Check::new(name, CheckStatus::Warn, format!("{} has Craft Anything turned off ({setting}).", c.display))
+                        .fix(format!("Remove {setting} from the craft-anything entry in {}{then}.", c.config.display()))
                 } else if !program_ok {
                     Check::new(name, CheckStatus::Fail, format!("{} points to a craft-anything-cli that no longer exists.", c.display)).fix(setup_cmd)
                 } else if desired.as_ref().is_some_and(|d| c.entry_is_current(&e, d)) {
@@ -267,7 +268,17 @@ fn ghidra_checks(settings: &craft_anything_engine::Settings, inherited: Option<&
                 }
                 _ => format!("Ghidra {version}: {}, from {source}.", install.map(|i| i.launcher.display().to_string()).unwrap_or_default()),
             };
-            checks.push(Check::new(name, status, text));
+            checks.push(match &st.missing_decompiler {
+                Some(missing) => Check::new(
+                    name,
+                    CheckStatus::Warn,
+                    format!(
+                        "Ghidra {version} is here ({source}), but it has no decompiler program for this computer, so Deep mode uses the built-in decompiler."
+                    ),
+                )
+                .fix(missing.fix()),
+                None => Check::new(name, status, text),
+            });
         }
     }
     if let Some(launcher) = st.install.as_ref().map(|i| i.launcher.clone()) {
@@ -413,6 +424,48 @@ mod engine_check_tests {
         // A version the doctor can read, the way a real JDK's release file says it.
         std::fs::write(at.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
         at.to_path_buf()
+    }
+
+    /// #2890: Ghidra's public macOS downloads have no decompiler program, so Deep mode can't use
+    /// them until the person builds it. Both a current and an older Ghidra say so.
+    #[test]
+    fn doctor_warns_about_a_ghidra_without_a_decompiler_for_this_computer() {
+        for (release, healthy) in [("ghidra_12.2_PUBLIC", CheckStatus::Ok), ("ghidra_12.1.4_PUBLIC", CheckStatus::Info)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join(release);
+            std::fs::create_dir_all(root.join("support")).unwrap();
+            std::fs::write(root.join("support").join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+            let mut s = craft_anything_engine::Settings::default();
+            s.engines.store_dir = Some(dir.path().join("engines"));
+            s.engines.only_configured = true;
+            s.engines.ghidra.install_dir = Some(root.clone());
+            let java = jdk(&dir.path().join("jdk-25"));
+            s.engines.ghidra.java_home = Some(java.clone());
+            let check = || engine_checks(&s, None).into_iter().find(|c| c.name == "engine:ghidra").unwrap();
+            assert_eq!(check().status, healthy, "a layout we don't recognise isn't warned about");
+
+            let programs = root.join("Ghidra/Features/Decompiler/os");
+            std::fs::create_dir_all(programs.join("another_system")).unwrap();
+            std::fs::write(programs.join("another_system").join("decompile"), "").unwrap();
+            let c = check();
+            assert_eq!(c.status, CheckStatus::Warn, "{c:?}");
+            // The folder is named with its links followed, as the launcher's are.
+            let gradle = std::fs::canonicalize(&root).unwrap().join("support").join("gradle");
+            let fix = c.remediation.unwrap_or_default();
+            assert!(fix.contains("buildNatives") && fix.contains(&gradle.display().to_string()), "{fix}");
+            // The Java may be in the engine store only, so the command says where it is.
+            assert_eq!(fix.contains(&format!("JAVA_HOME='{}'", java.display().to_string().replace('\'', r"'\''"))), !cfg!(windows), "{fix}");
+
+            let (folder, exe) = match std::env::consts::OS {
+                "macos" => ("mac_arm_64", "decompile"),
+                "windows" => ("win_x86_64", "decompile.exe"),
+                _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+                _ => ("linux_x86_64", "decompile"),
+            };
+            std::fs::create_dir_all(programs.join(folder)).unwrap();
+            std::fs::write(programs.join(folder).join(exe), "").unwrap();
+            assert_eq!(check().status, healthy);
+        }
     }
 
     #[test]

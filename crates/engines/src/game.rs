@@ -550,6 +550,7 @@ pub struct Places {
     pub program_files: Vec<PathBuf>,
     pub program_data: Option<PathBuf>,
     pub app_data: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
     pub home: Option<PathBuf>,
     /// The Steam client location registered on Windows, if present.
     pub steam_root: Option<PathBuf>,
@@ -558,6 +559,8 @@ pub struct Places {
     /// Explicit Visual Studio or VC toolset directories (`VSINSTALLDIR`, `VCINSTALLDIR`, `VCToolsInstallDir`).
     pub vs_roots: Vec<PathBuf>,
     pub applications: Option<PathBuf>,
+    /// The folder every account on a Mac shares, where the Epic launcher puts its engines.
+    pub shared: Option<PathBuf>,
     /// Craft Anything's own engine store (where it puts Godot).
     pub store: PathBuf,
     /// Look on PATH too (off in tests).
@@ -580,11 +583,13 @@ impl Places {
             program_files: [env("ProgramFiles"), env("ProgramFiles(x86)"), env("ProgramW6432")].into_iter().flatten().collect(),
             program_data: env("ProgramData"),
             app_data: env("APPDATA"),
+            local_app_data: env("LOCALAPPDATA"),
             home: env("HOME").or_else(|| env("USERPROFILE")),
             steam_root,
             unreal_root: env("UE_ROOT"),
             vs_roots: [env("VSINSTALLDIR"), env("VCINSTALLDIR"), env("VCToolsInstallDir")].into_iter().flatten().collect(),
             applications: cfg!(target_os = "macos").then(|| PathBuf::from("/Applications")),
+            shared: Some(PathBuf::from("/Users/Shared")),
             store,
             use_path: true,
         }
@@ -617,6 +622,8 @@ pub fn inventory(p: &Places) -> Inventory {
             p.program_files
                 .iter()
                 .flat_map(|pf| ["Win64", "Win32"].map(|w| pf.join("Epic Games/Launcher/Portal/Binaries").join(w).join("EpicGamesLauncher.exe")))
+                // The rebuilt launcher installs for one person (#2980).
+                .chain(p.local_app_data.iter().map(|d| d.join("Epic Games/Launcher/EpicGamesLauncher.exe")))
                 .chain(p.applications.iter().map(|a| a.join("Epic Games Launcher.app")))
                 .collect(),
         ),
@@ -704,21 +711,50 @@ fn unreal_installs(p: &Places) -> Vec<Installed> {
     if let Some(home) = &p.home {
         roots.extend(unreal_registry_roots(&home.join(".config")));
     }
-    // The Epic Games Launcher lists its engine installs here.
-    if let Some(dat) = p.program_data.as_ref().and_then(|d| std::fs::read_to_string(d.join("Epic/UnrealEngineLauncher/LauncherInstalled.dat")).ok())
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&dat)
-    {
-        for i in v["InstallationList"].as_array().into_iter().flatten() {
-            if i["AppName"].as_str().is_some_and(|n| n.starts_with("UE_")) {
-                roots.extend(i["InstallLocation"].as_str().map(PathBuf::from));
-            }
-        }
-    }
-    let shared = [p.program_files.iter().map(|pf| pf.join("Epic Games")).collect::<Vec<_>>(), vec![PathBuf::from("/Users/Shared/Epic Games")]].concat();
-    roots.extend(shared.iter().flat_map(|d| subdirs(d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
+    roots.extend(epic_launcher_roots(p));
+    // The rebuilt launcher's default is the person's own folder (#2980).
+    let defaults = p.program_files.iter().chain(&p.home).chain(&p.shared).map(|d| d.join("Epic Games"));
+    roots.extend(defaults.flat_map(|d| subdirs(&d)).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_"))));
     roots.sort();
     roots.dedup();
     roots.iter().filter_map(|dir| unreal_install(dir)).collect()
+}
+
+/// The engine folders the Epic Games Launcher recorded. Where depends on its version (#2980): one
+/// list for every install, a file per install beside an empty list, or the rebuilt launcher's
+/// own list, one install per line.
+fn epic_launcher_roots(p: &Places) -> Vec<PathBuf> {
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok();
+    let read = |path: &Path| head(path, 1 << 20);
+    let mut roots = Vec::new();
+    let mut add = |name: &serde_json::Value, folder: &serde_json::Value| {
+        if let Some(folder) = folder.as_str().map(PathBuf::from)
+            && (name.as_str().is_some_and(|n| n.starts_with("UE_")) || folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("UE_")))
+        {
+            roots.push(folder);
+        }
+    };
+    if let Some(epic) = p.program_data.as_ref().map(|d| d.join("Epic")) {
+        if let Some(v) = read(&epic.join("UnrealEngineLauncher/LauncherInstalled.dat")).and_then(|b| json(&b)) {
+            for i in v["InstallationList"].as_array().into_iter().flatten() {
+                add(&i["AppName"], &i["InstallLocation"]);
+            }
+        }
+        let records = std::fs::read_dir(epic.join("EpicGamesLauncher/Data/Manifests")).into_iter().flatten().flatten().map(|e| e.path());
+        for v in records.filter(|f| f.extension().is_some_and(|x| x == "item")).filter_map(|f| json(&read(&f)?)) {
+            if v["bIsIncompleteInstall"] != true {
+                add(&v["AppName"], &v["InstallLocation"]);
+            }
+        }
+    }
+    if let Some(list) = p.local_app_data.as_ref().and_then(|d| read(&d.join("com.epicgames.eglv2/installations.jsonl"))) {
+        for v in list.split(|b| *b == b'\n').filter_map(json) {
+            if v["complete"] != false {
+                add(&v["artifactId"], &v["dir"]);
+            }
+        }
+    }
+    roots
 }
 
 /// UnrealVersionSelector's per-user Linux registry. Only the Installations section contains roots.
@@ -938,30 +974,58 @@ pub fn download_page(b: Builder) -> &'static str {
 /// Visual Studio (Community is free); Unreal needs its "Game development with C++" workload.
 pub const VISUAL_STUDIO_PAGE: &str = "https://visualstudio.microsoft.com/downloads/";
 
-/// A vendor installer we can download for the person on this OS: (url, file name, the
-/// organisation that must have signed it).
-pub fn installer(b: Builder) -> Option<(&'static str, &'static str, &'static str)> {
+/// Who must have signed a vendor's installer: the exact organization (`O=`) values its
+/// code-signing certificate carries. A signer is accepted only when its subject has exactly one
+/// `O=` attribute equal, character for character, to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Publisher {
+    /// The vendor's name as shown to the person.
+    pub vendor: &'static str,
+    /// The legal organization names the vendor signs as.
+    pub organizations: &'static [&'static str],
+}
+
+/// Unity Hub's signer.
+pub const UNITY_PUBLISHER: Publisher = Publisher { vendor: "Unity Technologies", organizations: &["Unity Technologies ApS", "Unity Technologies SF"] };
+/// The Epic Games Launcher installer's signer.
+pub const EPIC_PUBLISHER: Publisher = Publisher { vendor: "Epic Games", organizations: &["Epic Games Inc.", "Epic Games, Inc."] };
+
+/// A vendor installer we can download for the person on this OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Installer {
+    pub url: &'static str,
+    pub file_name: &'static str,
+    /// Who must have signed it.
+    pub publisher: Publisher,
+}
+
+/// The vendor installer we can download for `b` on this OS, if any.
+pub fn installer(b: Builder) -> Option<Installer> {
     if !cfg!(windows) {
         return None;
     }
     match b {
-        Builder::Unity => Some(("https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.exe", "UnityHubSetup-x64.exe", "Unity Technologies")),
-        Builder::Unreal => Some((
-            "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi",
-            "EpicGamesLauncherInstaller.msi",
-            "Epic Games",
-        )),
+        Builder::Unity => Some(Installer {
+            url: "https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.exe",
+            file_name: "UnityHubSetup-x64.exe",
+            publisher: UNITY_PUBLISHER,
+        }),
+        Builder::Unreal => Some(Installer {
+            url: "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi",
+            file_name: "EpicGamesLauncherInstaller.msi",
+            publisher: EPIC_PUBLISHER,
+        }),
         _ => None,
     }
 }
 
 /// Download the vendor's installer into `dir` and check who signed it. Returns the file.
 pub fn download_installer(b: Builder, dir: &Path, cancel: Option<Cancel>, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, ToolError> {
-    let (url, name, org) = installer(b).ok_or_else(|| ToolError::new(ErrorCode::NotSupported, format!("{} can't be downloaded for you here.", b.name())))?;
+    let found = installer(b).ok_or_else(|| ToolError::new(ErrorCode::NotSupported, format!("{} can't be downloaded for you here.", b.name())))?;
     std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
-    let dest = dir.join(name);
-    crate::install::download_file(url, &dest, 2 << 30, cancel.as_ref(), progress)?;
-    if let Err(e) = verify_publisher(&dest, org) {
+    let dest = dir.join(found.file_name);
+    crate::install::download_file(found.url, &dest, 2 << 30, cancel.as_ref(), progress)?;
+    if let Err(e) = verify_publisher(&dest, &found.publisher) {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
@@ -977,15 +1041,83 @@ pub fn run_installer(path: &Path) -> Result<(), ToolError> {
     launch.label("the installer").remediation("Open the downloaded installer by hand, or get it from the official website.").start().map(|_| ())
 }
 
-/// Windows: the file carries a valid Authenticode signature from `org`. Elsewhere this can't be
-/// checked, so it refuses (the person gets the vendor's page instead).
-pub fn verify_publisher(path: &Path, org: &str) -> Result<(), ToolError> {
+/// What the signature check prints: one JSON object. `subject` is the signer certificate's
+/// subject `Name` as base64 DER (empty when there is no signer), so the organization is read
+/// from the encoded attribute, never from rendered text.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureReport {
+    status: String,
+    subject: String,
+    thumbprint: String,
+}
+
+/// The signer facts read from a signature check, typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerFacts {
+    /// Windows' signature status ("Valid", "NotSigned", "HashMismatch", ...).
+    pub status: String,
+    /// Every `O=` value in the signer's subject, exactly as encoded.
+    pub organizations: Vec<String>,
+    /// The signer certificate's SHA-1 thumbprint as Windows reports it.
+    pub thumbprint: String,
+}
+
+/// Why a signature check's output was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignerRefusal {
+    /// The output wasn't the JSON object the check prints, or its subject wasn't a DER `Name`.
+    Malformed,
+    /// Windows didn't call the signature valid.
+    NotValid { status: String },
+    /// Valid, but not signed by the expected organization (none, several, or another one).
+    WrongOrganization { organizations: Vec<String> },
+}
+
+/// Read the signature check's output into typed facts. Pure: no PowerShell is run.
+pub fn parse_signer(output: &str) -> Result<SignerFacts, SignerRefusal> {
+    use base64::Engine as _;
+    let output = output.trim();
+    // serde also fills a struct from an array by position; only the object the check prints counts.
+    if !output.starts_with('{') {
+        return Err(SignerRefusal::Malformed);
+    }
+    let report: SignatureReport = serde_json::from_str(output).map_err(|_| SignerRefusal::Malformed)?;
+    let organizations = if report.subject.is_empty() {
+        Vec::new()
+    } else {
+        let der = base64::engine::general_purpose::STANDARD.decode(report.subject.as_bytes()).map_err(|_| SignerRefusal::Malformed)?;
+        craft_anything_formats::der::name_attribute_values(&der, "2.5.4.10").ok_or(SignerRefusal::Malformed)?
+    };
+    Ok(SignerFacts { status: report.status, organizations, thumbprint: report.thumbprint })
+}
+
+/// Accept the signature check's output only when Windows calls the signature valid and the
+/// signer's subject has exactly one organization equal to one of `publisher`'s.
+pub fn check_signer(output: &str, publisher: &Publisher) -> Result<SignerFacts, SignerRefusal> {
+    let facts = parse_signer(output)?;
+    if facts.status != "Valid" {
+        return Err(SignerRefusal::NotValid { status: facts.status });
+    }
+    match facts.organizations.as_slice() {
+        [only] if publisher.organizations.contains(&only.as_str()) => Ok(facts),
+        _ => Err(SignerRefusal::WrongOrganization { organizations: facts.organizations }),
+    }
+}
+
+/// Windows: the file carries a valid Authenticode signature from `publisher`. Elsewhere this
+/// can't be checked, so it refuses (the person gets the vendor's page instead).
+pub fn verify_publisher(path: &Path, publisher: &Publisher) -> Result<(), ToolError> {
     if !cfg!(windows) {
         return Err(ToolError::new(ErrorCode::NotSupported, "Installer signatures can only be checked on Windows."));
     }
-    // The path goes in through the environment, never into the script text.
+    // The path goes in through the environment, never into the script text. The subject goes
+    // out as its DER bytes so the organization is parsed here, not matched in rendered text.
     let script = "$s = Get-AuthenticodeSignature -LiteralPath $env:CA_FILE; \
-                  [Console]::Out.Write(([string]$s.Status) + '|' + $s.SignerCertificate.Subject)";
+                  $c = $s.SignerCertificate; \
+                  $subject = ''; $thumb = ''; \
+                  if ($c) { $subject = [Convert]::ToBase64String($c.SubjectName.RawData); $thumb = [string]$c.Thumbprint }; \
+                  [Console]::Out.Write((@{ status = [string]$s.Status; subject = $subject; thumbprint = $thumb } | ConvertTo-Json -Compress))";
     // Usually a second or two; checking the certificate's revocation online can take longer.
     let out = Process::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -995,14 +1127,21 @@ pub fn verify_publisher(path: &Path, org: &str) -> Result<(), ToolError> {
         .label("the installer signature check")
         .remediation("Windows PowerShell is needed to check the installer's signature; get the installer from the official website instead.")
         .run()?;
-    let text = out.stdout_text();
-    let (status, subject) = text.split_once('|').unwrap_or((text.as_ref(), ""));
-    if status.trim() == "Valid" && subject.contains(org) {
-        Ok(())
-    } else {
-        Err(ToolError::new(ErrorCode::FileHashMismatch, format!("The download isn't signed by {org}, so it wasn't opened."))
-            .with_remediation("Get it from the official website instead.")
-            .with_details(serde_json::json!({"status": status.trim(), "signer": subject.trim()})))
+    let vendor = publisher.vendor;
+    match check_signer(&out.stdout_text(), publisher) {
+        Ok(_) => Ok(()),
+        Err(refusal) => {
+            let details = match &refusal {
+                SignerRefusal::Malformed => serde_json::json!({"reason": "malformed"}),
+                SignerRefusal::NotValid { status } => serde_json::json!({"reason": "not_valid", "status": status}),
+                SignerRefusal::WrongOrganization { organizations } => {
+                    serde_json::json!({"reason": "wrong_organization", "organizations": organizations, "expected": publisher.organizations})
+                }
+            };
+            Err(ToolError::new(ErrorCode::FileHashMismatch, format!("The download isn't signed by {vendor}, so it wasn't opened."))
+                .with_remediation("Get it from the official website instead.")
+                .with_details(details))
+        }
     }
 }
 
@@ -1302,6 +1441,52 @@ mod tests {
         assert!(inventory(&p).engines.is_empty(), "a list that can't be read finds nothing");
     }
 
+    /// #2980: newer Epic launchers leave `LauncherInstalled.dat` empty or don't write it.
+    #[test]
+    fn finds_unreal_and_the_launcher_from_newer_epic_launchers_records() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, local) = (d.path().join("ProgramData"), d.path().join("Local"));
+        let engine = |folder: &str| {
+            touch(d.path(), &format!("{folder}/Engine/Binaries/Win64/UnrealEditor.exe"), b"");
+            d.path().join(folder)
+        };
+        touch(&data, "Epic/UnrealEngineLauncher/LauncherInstalled.dat", br#"{"InstallationList": []}"#);
+        let item = |file: &str, record: serde_json::Value| {
+            let bytes = [b"\xef\xbb\xbf".as_slice(), record.to_string().as_bytes()].concat();
+            touch(&data, &format!("Epic/EpicGamesLauncher/Data/Manifests/{file}.item"), &bytes);
+        };
+        item("a", serde_json::json!({"AppName": "UE_5.7", "InstallLocation": engine("games/UE_5.7"), "bIsIncompleteInstall": false}));
+        item("b", serde_json::json!({"AppName": "UE_5.6", "InstallLocation": engine("games/UE_5.6"), "bIsIncompleteInstall": true}));
+        item("c", serde_json::json!({"AppName": "SomeGame", "InstallLocation": engine("games/ModKit"), "bIsIncompleteInstall": false}));
+        let lines = [
+            serde_json::json!({"version": 1, "entries": 2}),
+            serde_json::json!({"artifactId": "0123abcd", "dir": engine("new/UE_5.8"), "complete": true}),
+            serde_json::json!({"artifactId": "UE_5.9", "dir": engine("new/UE_5.9"), "complete": false}),
+        ];
+        touch(&local, "com.epicgames.eglv2/installations.jsonl", lines.map(|l| l.to_string()).join("\r\n").as_bytes());
+        touch(&local, "Epic Games/Launcher/EpicGamesLauncher.exe", b"");
+
+        let inv = inventory(&Places { program_data: Some(data), local_app_data: Some(local), ..Default::default() });
+        let versions: Vec<_> = inv.engines.iter().map(|i| i.version.as_str()).collect();
+        assert_eq!(versions, ["5.8", "5.7"], "finished engines from both records, and no games");
+        assert!(inv.epic_launcher.is_some());
+
+        touch(d.path(), "home/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor.exe", b"");
+        let inv = inventory(&Places { home: Some(d.path().join("home")), ..Default::default() });
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.9", "the rebuilt launcher's default folder, without any record");
+    }
+
+    /// The folder is one of the given places, so an Unreal Engine on the Mac that runs these tests
+    /// stays out of them.
+    #[test]
+    fn finds_unreal_in_the_folder_a_macs_accounts_share() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "Epic Games/UE_5.8/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor", b"");
+        let inv = inventory(&Places { shared: Some(d.path().to_path_buf()), ..Default::default() });
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.8");
+        assert!(unreal_installs(&Places::default()).is_empty(), "only the given places are searched");
+    }
+
     #[test]
     fn visual_studio_instance_state_finds_cpp_tools_outside_program_files() {
         let d = tempfile::tempdir().unwrap();
@@ -1589,6 +1774,133 @@ mod tests {
     fn stacks_round_trip() {
         for b in Builder::ALL {
             assert_eq!(Builder::from_stack(b.stack()), Some(b));
+        }
+    }
+
+    /// A short DER TLV (content under 128 bytes, which is all these names need).
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+        assert!(content.len() < 128);
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A DER `Name` of single-attribute RDNs: (last OID byte under 2.5.4, UTF8String value).
+    fn der_name(rdns: &[(u8, &str)]) -> Vec<u8> {
+        let mut seq = Vec::new();
+        for (attr, value) in rdns {
+            let mut atv = tlv(0x06, &[0x55, 0x04, *attr]);
+            atv.extend(tlv(0x0c, value.as_bytes()));
+            seq.extend(tlv(0x31, &tlv(0x30, &atv)));
+        }
+        tlv(0x30, &seq)
+    }
+
+    const CN: u8 = 0x03;
+    const O: u8 = 0x0a;
+
+    fn report(status: &str, subject: &[u8]) -> String {
+        use base64::Engine as _;
+        let subject = base64::engine::general_purpose::STANDARD.encode(subject);
+        serde_json::json!({"status": status, "subject": subject, "thumbprint": "00AABB"}).to_string()
+    }
+
+    #[test]
+    fn signer_check_accepts_a_valid_signature_with_the_exact_organization() {
+        let unity = report("Valid", &der_name(&[(0x06, "DK"), (O, "Unity Technologies ApS"), (CN, "Unity Technologies ApS")]));
+        let facts = check_signer(&unity, &UNITY_PUBLISHER).unwrap();
+        assert_eq!(facts.organizations, ["Unity Technologies ApS"]);
+        assert_eq!(facts.thumbprint, "00AABB");
+        let epic = report("Valid", &der_name(&[(O, "Epic Games Inc."), (CN, "Epic Games Inc.")]));
+        assert!(check_signer(&epic, &EPIC_PUBLISHER).is_ok());
+        // A trailing newline from the console is fine.
+        assert!(check_signer(&format!("{epic}\r\n"), &EPIC_PUBLISHER).is_ok());
+        // The right signer for one vendor isn't the other's.
+        assert!(matches!(check_signer(&epic, &UNITY_PUBLISHER), Err(SignerRefusal::WrongOrganization { .. })));
+    }
+
+    #[test]
+    fn signer_check_refuses_an_organization_that_only_contains_the_vendor() {
+        for subject in [
+            der_name(&[(O, "Unity Technologies ApS Evil Ltd"), (CN, "Unity Technologies ApS")]),
+            der_name(&[(O, "Unity Technologies Evil Ltd")]),
+            der_name(&[(O, "Evil Unity Technologies ApS")]),
+            der_name(&[(O, "unity technologies aps")]),
+            der_name(&[(O, "Unity Technologies ApS ")]),
+            // The vendor's name in CN or OU only.
+            der_name(&[(CN, "Unity Technologies ApS"), (O, "Evil Ltd")]),
+            der_name(&[(CN, "Unity Technologies ApS")]),
+            der_name(&[(0x0b, "Unity Technologies ApS"), (O, "Evil Ltd")]),
+            // Two organizations, one of them right.
+            der_name(&[(O, "Unity Technologies ApS"), (O, "Evil Ltd")]),
+            // The rendered subject a substring check used to accept.
+            der_name(&[(CN, "Evil, O=Unity Technologies ApS")]),
+        ] {
+            let out = report("Valid", &subject);
+            assert!(matches!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::WrongOrganization { .. })), "{out}");
+        }
+    }
+
+    #[test]
+    fn signer_check_refuses_signatures_windows_does_not_call_valid() {
+        let subject = der_name(&[(O, "Unity Technologies ApS")]);
+        for status in ["NotSigned", "HashMismatch", "UnknownError", "NotTrusted", "NotSupportedFileFormat", "Incompatible", "valid", " Valid", ""] {
+            let out = report(status, &subject);
+            assert_eq!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::NotValid { status: status.to_string() }), "{status}");
+        }
+        // No signer certificate at all.
+        let unsigned = serde_json::json!({"status": "NotSigned", "subject": "", "thumbprint": ""}).to_string();
+        assert!(matches!(check_signer(&unsigned, &UNITY_PUBLISHER), Err(SignerRefusal::NotValid { .. })));
+        let valid_no_signer = serde_json::json!({"status": "Valid", "subject": "", "thumbprint": ""}).to_string();
+        assert_eq!(check_signer(&valid_no_signer, &UNITY_PUBLISHER), Err(SignerRefusal::WrongOrganization { organizations: vec![] }));
+    }
+
+    #[test]
+    fn signer_check_refuses_malformed_output() {
+        let good = der_name(&[(O, "Unity Technologies ApS")]);
+        let mut trailing = good.clone();
+        trailing.push(0);
+        for out in [
+            String::new(),
+            "Valid|CN=Unity Technologies ApS, O=Unity Technologies ApS".to_string(),
+            "Valid".to_string(),
+            "{}".to_string(),
+            "[]".to_string(),
+            "null".to_string(),
+            serde_json::json!({"status": "Valid", "thumbprint": "00"}).to_string(),
+            serde_json::json!({"status": "Valid", "subject": "not base64!", "thumbprint": "00"}).to_string(),
+            serde_json::json!({"status": 0, "subject": "", "thumbprint": ""}).to_string(),
+            serde_json::json!({"status": "Valid", "subject": "", "thumbprint": "", "organization": "Unity Technologies ApS"}).to_string(),
+            report("Valid", &good[..good.len() - 1]),
+            report("Valid", &trailing),
+            report("Valid", b"garbage"),
+            format!("{} {}", report("Valid", &good), report("Valid", &good)),
+        ] {
+            assert_eq!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed), "{out}");
+        }
+    }
+
+    #[test]
+    fn signer_check_refuses_a_report_written_as_an_array() {
+        use base64::Engine as _;
+        let subject = base64::engine::general_purpose::STANDARD.encode(der_name(&[(O, "Unity Technologies ApS")]));
+        // The right values by position, without the names that say what they are.
+        let array = serde_json::json!(["Valid", subject, "00AABB"]).to_string();
+        for out in [array.clone(), format!(" {array}\r\n"), format!("[{array}]")] {
+            assert_eq!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed), "{out}");
+        }
+        // A field given twice stays refused too.
+        let twice = format!(r#"{{"status":"NotSigned","status":"Valid","subject":"{subject}","thumbprint":""}}"#);
+        assert_eq!(check_signer(&twice, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed));
+    }
+
+    #[test]
+    fn publisher_table_holds_exact_names() {
+        for p in [UNITY_PUBLISHER, EPIC_PUBLISHER] {
+            assert!(!p.organizations.is_empty());
+            for o in p.organizations {
+                assert_eq!(o.trim(), *o);
+            }
         }
     }
 }

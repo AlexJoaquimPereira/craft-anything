@@ -189,6 +189,8 @@ pub struct IndexShift {
 pub enum Op {
     Reg(String),
     Imm(i64),
+    /// When an A64 access also moves its base (`[x0], #4`, `[x0, #4]!`), an [`Op::Imm`] with the
+    /// distance follows.
     Mem(MemOp),
     /// A branch target.
     Addr(u64),
@@ -198,6 +200,9 @@ pub enum Op {
         shift: Shift,
         amount: u8,
     },
+    /// An operand with no form here: a vector or one of its elements, a fraction, a condition, a
+    /// system register, or a shifted A32 register.
+    Unknown,
 }
 
 /// How an [`Op::Shifted`] register is changed before use: a shift, or an extension from the width
@@ -260,6 +265,8 @@ pub enum Kind {
     Call,
     Ret,
     Other,
+    /// An instruction the decoder doesn't know ([`undecoded`]): what it does isn't known either.
+    Undecoded,
 }
 
 /// A decoded instruction.
@@ -273,6 +280,7 @@ pub struct Insn {
     pub operands: String,
     pub kind: Kind,
     pub flow: Flow,
+    /// The condition of a branch, a 32-bit ARM call or an x86 `cmovcc`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cond: Option<Cond>,
     /// Addresses the operands point at (memory, address-like immediates), not branch targets.
@@ -306,6 +314,42 @@ pub fn decode(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     }
 }
 
+/// The ARM instruction at `addr` that [`decode`] doesn't know. Its length is known all the same
+/// (four bytes, or what the first halfword says in Thumb), so what follows it can be read.
+/// An x86 instruction's length isn't, so there is none.
+pub(crate) fn undecoded(mode: Mode, bytes: &[u8], addr: u64) -> Option<Insn> {
+    let half = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    let first = half(0)?;
+    let (mnemonic, len, word) = match mode {
+        Mode::A64 | Mode::A32 => (".inst", 4, half(2)? << 16 | first),
+        Mode::T32 if first < 0xe800 => (".inst.n", 2, first),
+        Mode::T32 => (".inst.w", 4, first << 16 | half(2)?),
+        _ => return None,
+    };
+    // `vldr` from a place relative to the program counter: what it reads is data.
+    let literal = match mode {
+        Mode::A32 => word & 0x0f3f_0e00 == 0x0d1f_0a00,
+        _ => mode == Mode::T32 && word & 0xff3f_0e00 == 0xed1f_0a00,
+    };
+    let from = addr.wrapping_add(if mode == Mode::T32 { 4 } else { 8 }) & !3;
+    let distance = u64::from(word & 0xff) * 4;
+    let place = if word & 0x0080_0000 != 0 { from.wrapping_add(distance) } else { from.wrapping_sub(distance) };
+    Some(Insn {
+        addr,
+        len,
+        mnemonic: mnemonic.into(),
+        operands: format!("{word:#x}"),
+        kind: Kind::Undecoded,
+        flow: Flow::Next,
+        cond: None,
+        refs: literal.then_some(place).into_iter().collect(),
+        ops: Vec::new(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+        sets_flags: false,
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // x86
 
@@ -324,9 +368,23 @@ fn full_name(r: Register) -> Option<String> {
 fn x86_kind(m: Mnemonic) -> Kind {
     use Mnemonic as M;
     match m {
-        M::Mov | M::Cmove | M::Cmovne | M::Cmovl | M::Cmovle | M::Cmovg | M::Cmovge | M::Cmovb | M::Cmovbe | M::Cmova | M::Cmovae | M::Cmovs | M::Cmovns => {
-            Kind::Mov
-        }
+        M::Mov
+        | M::Cmove
+        | M::Cmovne
+        | M::Cmovl
+        | M::Cmovle
+        | M::Cmovg
+        | M::Cmovge
+        | M::Cmovb
+        | M::Cmovbe
+        | M::Cmova
+        | M::Cmovae
+        | M::Cmovs
+        | M::Cmovns
+        | M::Cmovo
+        | M::Cmovno
+        | M::Cmovp
+        | M::Cmovnp => Kind::Mov,
         M::Movsx | M::Movsxd => Kind::MovSx,
         M::Movzx => Kind::MovZx,
         M::Lea => Kind::Lea,
@@ -491,6 +549,8 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
             Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz => Some(Cond::RegZero("rcx".into())),
             _ => x86_cond(ins.condition_code()),
         },
+        // `cmovcc`; a plain `mov` has no condition.
+        _ if kind == Kind::Mov => x86_cond(ins.condition_code()),
         _ => None,
     };
     // Branch targets are not data references.
@@ -519,6 +579,13 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     // The stack adjustment above is implicit, but POP into SP replaces its value.
     if kind == Kind::Pop && matches!(ops.first(), Some(Op::Reg(r)) if canonical_reg(r) == "rsp") {
         push_unique(&mut writes, "rsp".into());
+    }
+    // A conditional move keeps the destination's value when its condition fails.
+    if kind == Kind::Mov
+        && cond.is_some()
+        && let Some(Op::Reg(r)) = ops.first()
+    {
+        push_unique(&mut reads, canonical_reg(r));
     }
     // xor r, r / sub r, r define r without reading it.
     if matches!(kind, Kind::Xor | Kind::Sub)
@@ -687,6 +754,8 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     let mut reads: Vec<String> = Vec::new();
     let mut writes: Vec<String> = Vec::new();
     let mut target = None;
+    // Empty when another kind of register comes first: general ones after it are only read
+    // (`scvtf d0, w0`).
     let mut first_reg: Option<String> = None;
     let mut regs_in_order: Vec<String> = Vec::new();
     let wide = matches!(inst.operands.first(), Some(Operand::Register(A64Size::X, _) | Operand::RegisterOrSP(A64Size::X, _)));
@@ -758,12 +827,13 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                     push_unique(&mut reads, c.clone());
                     if wb {
                         push_unique(&mut writes, c);
+                        ops.push(Op::Imm(i64::from(off)));
                     }
                 }
             }
             Operand::RegPostIndex(n, off) => {
                 ops.push(Op::Mem(MemOp { base: a64_canon(n, true), index: None, index_shift: None, scale: 1, disp: 0, size: 0, addr: None, seg: None }));
-                let _ = off;
+                ops.push(Op::Imm(i64::from(off)));
                 if let Some(c) = a64_canon(n, true) {
                     push_unique(&mut reads, c.clone());
                     push_unique(&mut writes, c);
@@ -802,7 +872,15 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                     push_unique(&mut writes, base);
                 }
             }
-            _ => ops.push(Op::Imm(0)),
+            Operand::SIMDRegister(size, n) => {
+                ops.push(Op::Reg(format!("{size:?}{n}").to_ascii_lowercase()));
+                first_reg.get_or_insert_default();
+            }
+            Operand::ImmediateDouble(v) if v.trunc() == v => ops.push(Op::Imm(v as i64)),
+            _ => {
+                ops.push(Op::Unknown);
+                first_reg.get_or_insert_default();
+            }
         }
     }
     // Move-wide immediates: MOVN moves the inverted value, MOVK replaces only its 16 bits.
@@ -862,6 +940,20 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         _ => (Flow::Next, None),
     };
     let kind = match inst.opcode {
+        // `add d0, d1, d2` adds integers, which `d0 = d1 + d2` doesn't say.
+        Opcode::ADD | Opcode::SUB if first_reg.as_deref() == Some("") => Kind::Other,
+        // To or from a general register the bits move unconverted, which `x0 = d0` doesn't say.
+        Opcode::FMOV
+            if matches!(
+                (inst.operands.first(), inst.operands.get(1)),
+                (Some(Operand::SIMDRegister(..)), Some(Operand::SIMDRegister(..) | Operand::ImmediateDouble(_)))
+            ) =>
+        {
+            Kind::Mov
+        }
+        Opcode::FADD => Kind::Add,
+        Opcode::FSUB => Kind::Sub,
+        Opcode::FMUL => Kind::Mul,
         Opcode::ADRP => Kind::Adrp,
         Opcode::ADR => Kind::Adr,
         Opcode::ADD | Opcode::ADDS => Kind::Add,
@@ -874,7 +966,7 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::MADD | Opcode::MSUB | Opcode::SMULL | Opcode::UMULL => Kind::Mul,
         Opcode::SDIV | Opcode::UDIV => Kind::Div,
         Opcode::LDAXR | Opcode::LDAXRB | Opcode::LDAXRH => Kind::Load,
-        Opcode::LDP | Opcode::LDPSW | Opcode::LDXP | Opcode::LDAXP => Kind::LoadPair,
+        Opcode::LDP | Opcode::LDNP | Opcode::LDPSW | Opcode::LDXP | Opcode::LDAXP => Kind::LoadPair,
         Opcode::STP | Opcode::STNP => Kind::StorePair,
         Opcode::B
         | Opcode::Bcc(_)
@@ -938,7 +1030,9 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         }
         _ => {
             let mut it = regs_in_order.into_iter();
-            if let Some(d) = it.next() {
+            if first_reg.as_deref() != Some("")
+                && let Some(d) = it.next()
+            {
                 if first_reg.as_deref() == Some("zr")
                     && (op_name.ends_with('S')
                         || matches!(
@@ -983,7 +1077,9 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     if matches!(flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
         push_unique(&mut writes, "x30".into());
     }
-    let sets_flags = matches!(inst.opcode, Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN) || op_name.starts_with("FCMP");
+    let sets_flags = matches!(inst.opcode, Opcode::SUBS | Opcode::ADDS | Opcode::ANDS | Opcode::CCMP | Opcode::CCMN)
+        || op_name.starts_with("FCMP")
+        || op_name.starts_with("FCCMP");
     let (mnemonic, operands) = if fmt {
         let (m, o) = split_text(&inst.to_string());
         (m, absolutize(&o, if inst.opcode == Opcode::ADRP { addr & !0xfff } else { addr }))
@@ -1021,8 +1117,19 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
 // ---------------------------------------------------------------------------------------------
 // ARM (A32 / T32): decode and control flow; operand structure is coarse.
 
+/// The number in a `udf` that yaxpeax doesn't know: words the architecture keeps undefined for
+/// good, which compilers put where a program must not go on.
+fn a32_udf(mode: Mode, bytes: &[u8]) -> Option<u32> {
+    let word = u32::from_le_bytes(bytes.try_into().ok()?);
+    match mode {
+        Mode::A32 if word & 0xfff0_00f0 == 0xe7f0_00f0 => Some((word >> 4) & 0xfff0 | word & 0xf),
+        Mode::T32 if word & 0xf000_fff0 == 0xa000_f7f0 => Some((word & 0xf) << 12 | (word >> 16) & 0xfff),
+        _ => None,
+    }
+}
+
 fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
-    use yaxpeax_arm::armv7::{ConditionCode as C, InstDecoder, Opcode, Operand};
+    use yaxpeax_arm::armv7::{ConditionCode as C, InstDecoder, Opcode, Operand, RegShiftStyle, ShiftStyle};
     let dec = if mode == Mode::T32 { InstDecoder::default_thumb() } else { InstDecoder::default() };
     let window = bytes.get(..bytes.len().min(4))?;
     if mode == Mode::A32 {
@@ -1032,6 +1139,10 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         if word & 0x0e10_00d0 == 0x0000_00d0 && (word >> 12) & 0xf == 15 {
             return None;
         }
+    }
+    if let Some(number) = a32_udf(mode, window) {
+        let trap = undecoded(mode, window, addr)?;
+        return Some(Insn { mnemonic: "udf".into(), operands: format!("{number:#x}"), kind: Kind::Other, flow: Flow::Stop, ..trap });
     }
     let mut reader = U8Reader::new(window);
     let inst = dec.decode(&mut reader).ok()?;
@@ -1082,15 +1193,62 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
                 push_unique(&mut reads, format!("r{}", r.number()));
                 push_unique(&mut reads, format!("r{}", m.number()));
             }
-            Operand::RegDerefPreindexOffset(r, ..)
-            | Operand::RegDerefPostindexOffset(r, ..)
-            | Operand::RegDerefPreindexReg(r, ..)
-            | Operand::RegDerefPostindexReg(r, ..)
-            | Operand::RegDerefPreindexRegShift(r, ..)
-            | Operand::RegDerefPostindexRegShift(r, ..) => {
+            // Post-indexed: the address is the base alone, which then moves.
+            Operand::RegDerefPostindexOffset(r, ..) | Operand::RegDerefPostindexReg(r, ..) | Operand::RegDerefPostindexRegShift(r, ..) => {
                 exact = false;
                 ops.push(mem(r.number(), None, 0, false));
-                push_unique(&mut reads, format!("r{}", r.number()));
+                let base = format!("r{}", r.number());
+                push_unique(&mut writes, base.clone());
+                push_unique(&mut reads, base);
+                match *o {
+                    Operand::RegDerefPostindexReg(_, m, ..) => push_unique(&mut reads, format!("r{}", m.number())),
+                    Operand::RegDerefPostindexRegShift(_, s, ..) => {
+                        for m in shift_registers(s) {
+                            push_unique(&mut reads, m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Operand::RegDerefPreindexOffset(r, _, add, wback)
+            | Operand::RegDerefPreindexReg(r, _, add, wback)
+            | Operand::RegDerefPreindexRegShift(r, _, add, wback) => {
+                let (index, scale, disp) = match *o {
+                    Operand::RegDerefPreindexReg(_, m, ..) => (Some(m.number()), None, 0),
+                    Operand::RegDerefPreindexRegShift(_, s, ..) => match s.into_shift() {
+                        RegShiftStyle::RegImm(s) => {
+                            let scale = 1u8.checked_shl(s.imm().into()).filter(|v| *v > 0 && s.stype() == ShiftStyle::LSL);
+                            (Some(s.shiftee().number()), scale, 0)
+                        }
+                        RegShiftStyle::RegReg(s) => (Some(s.shiftee().number()), None, 0),
+                    },
+                    Operand::RegDerefPreindexOffset(_, off, ..) => (None, None, if add { i64::from(off) } else { -i64::from(off) }),
+                    _ => (None, None, 0),
+                };
+                exact &= add && !wback && scale.is_some() && r.number() != 15;
+                let mut op = mem(r.number(), index, disp, false);
+                if let (Op::Mem(m), Some(scale)) = (&mut op, scale) {
+                    m.scale = scale;
+                }
+                ops.push(op);
+                let base = format!("r{}", r.number());
+                if wback {
+                    push_unique(&mut writes, base.clone());
+                }
+                push_unique(&mut reads, base);
+                if let Some(m) = index {
+                    push_unique(&mut reads, format!("r{m}"));
+                }
+            }
+            // A shifted register has no form in C here either. Wide Thumb instructions say `lsl #0`
+            // for a plain one.
+            Operand::RegShift(s) => {
+                exact &= matches!(s.into_shift(), RegShiftStyle::RegImm(s) if s.imm() == 0 && s.stype() == ShiftStyle::LSL);
+                let registers = shift_registers(s);
+                ops.extend(registers.first().cloned().map(Op::Reg));
+                for r in registers {
+                    push_unique(&mut reads, r);
+                }
             }
             Operand::BranchOffset(off) => {
                 let t = (addr.wrapping_add(pc_bias - 8)).wrapping_add((i64::from(off) * 4) as u64);
@@ -1138,7 +1296,7 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
             }
             Operand::Imm12(v) => ops.push(Op::Imm(i64::from(v))),
             Operand::Imm32(v) => ops.push(Op::Imm(i64::from(v))),
-            _ => ops.push(Op::Imm(0)),
+            _ => ops.push(Op::Unknown),
         }
     }
     let conditional = inst.condition != C::AL;
@@ -1167,12 +1325,6 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::UDF | Opcode::BKPT => Flow::Stop,
         _ => Flow::Next,
     };
-    let flow = if conditional && matches!(flow, Flow::Return | Flow::IndirectJump { .. }) {
-        // A conditional return can fall through; treat as an unresolved branch that continues.
-        Flow::Next
-    } else {
-        flow
-    };
     let name = format!("{:?}", inst.opcode).to_ascii_lowercase();
     let kind = match inst.opcode {
         Opcode::MOV => Kind::Mov,
@@ -1186,6 +1338,8 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Opcode::STR => Kind::Store,
         Opcode::B | Opcode::BX | Opcode::CBZ | Opcode::CBNZ => Kind::Branch,
         Opcode::BL | Opcode::BLX => Kind::Call,
+        // It only says when the next instructions run, and each of them says so itself.
+        Opcode::IT => Kind::Nop,
         _ => Kind::Other,
     };
     let list_writes = matches!(inst.opcode, Opcode::POP | Opcode::LDM(..));
@@ -1205,40 +1359,123 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     // Every plain store reads its first register (the value), though only `STR` lifts as a store.
     // (`STREX` is not one: its first register is the status it writes.)
     let stores_first = matches!(inst.opcode, Opcode::STRB | Opcode::STRH | Opcode::STRD | Opcode::STRT | Opcode::STRBT | Opcode::STRHT);
+    let compares = matches!(inst.opcode, Opcode::CMP | Opcode::CMN | Opcode::TST | Opcode::TEQ);
     for (i, r) in reg_ops.iter().enumerate() {
         let n = format!("r{r}");
-        if i == 0 && !stores_first && !matches!(kind, Kind::Store | Kind::Cmp | Kind::Test | Kind::Push | Kind::Branch | Kind::Call) {
+        if i == 1 && inst.opcode == Opcode::LDRD
+            || i == 0 && !stores_first && !compares && !matches!(kind, Kind::Store | Kind::Push | Kind::Branch | Kind::Call)
+        {
             push_unique(&mut writes, n);
         } else {
             push_unique(&mut reads, n);
         }
     }
     let kind = if exact { kind } else { Kind::Other };
-    let conditional_call = conditional && matches!(flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-    let cond = if conditional_call || matches!(flow, Flow::Cond { .. }) {
-        Some(match inst.condition {
-            C::EQ => Cond::Eq,
-            C::NE => Cond::Ne,
-            C::HS => Cond::AboveEq,
-            C::LO => Cond::Below,
-            C::MI => Cond::Sign,
-            C::PL => Cond::NotSign,
-            C::VS => Cond::Overflow,
-            C::VC => Cond::NotOverflow,
-            C::HI => Cond::Above,
-            C::LS => Cond::BelowEq,
-            C::GE => Cond::Ge,
-            C::LT => Cond::Lt,
-            C::GT => Cond::Gt,
-            C::LE => Cond::Le,
-            _ => Cond::Eq,
-        })
-    } else {
-        None
+    let cond = match (inst.opcode, reg_ops.first()) {
+        (Opcode::CBZ, Some(r)) => Some(Cond::RegZero(format!("r{r}"))),
+        (Opcode::CBNZ, Some(r)) => Some(Cond::RegNonZero(format!("r{r}"))),
+        _ => None,
     };
     let (mnemonic, operands) = if fmt { split_text(&inst.to_string()) } else { (name, String::new()) };
-    let operands = absolutize(&operands, addr.wrapping_add(pc_bias));
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || matches!(kind, Kind::Cmp | Kind::Test) })
+    // The decoder writes a target as a distance from the instruction.
+    let operands = match (target, operands.split_once('$')) {
+        (Some(t), Some((before, _))) => format!("{before}{t:#x}"),
+        _ => operands,
+    };
+    let mut insn =
+        Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || compares || inst.opcode == Opcode::MSR };
+    if let Some((cond, _)) = arm_condition(inst.condition as u8) {
+        run_if(&mut insn, cond);
+    }
+    Some(insn)
+}
+
+/// The registers a shifted register operand reads: the shifted one, then the one with the amount.
+fn shift_registers(s: yaxpeax_arm::armv7::RegShift) -> Vec<String> {
+    use yaxpeax_arm::armv7::RegShiftStyle;
+    match s.into_shift() {
+        RegShiftStyle::RegImm(s) => vec![format!("r{}", s.shiftee().number())],
+        RegShiftStyle::RegReg(s) => vec![format!("r{}", s.shiftee().number()), format!("r{}", s.shifter().number())],
+    }
+}
+
+/// An ARM condition by its number, with its suffix; `None` for "always".
+fn arm_condition(number: u8) -> Option<(Cond, &'static str)> {
+    Some(match number {
+        0 => (Cond::Eq, "eq"),
+        1 => (Cond::Ne, "ne"),
+        2 => (Cond::AboveEq, "hs"),
+        3 => (Cond::Below, "lo"),
+        4 => (Cond::Sign, "mi"),
+        5 => (Cond::NotSign, "pl"),
+        6 => (Cond::Overflow, "vs"),
+        7 => (Cond::NotOverflow, "vc"),
+        8 => (Cond::Above, "hi"),
+        9 => (Cond::BelowEq, "ls"),
+        10 => (Cond::Ge, "ge"),
+        11 => (Cond::Lt, "lt"),
+        12 => (Cond::Gt, "gt"),
+        13 => (Cond::Le, "le"),
+        _ => return None,
+    })
+}
+
+/// Make an ARM instruction one that runs only under `cond`. A return or an indirect jump keeps its
+/// flow, and with a condition the next instruction is reached too.
+fn run_if(i: &mut Insn, cond: Cond) {
+    match i.flow {
+        Flow::Cond { .. } | Flow::Call { .. } | Flow::IndirectCall { .. } => {}
+        Flow::Jump { target } => i.flow = Flow::Cond { target },
+        // A breakpoint stops whatever its condition.
+        Flow::Stop if !i.mnemonic.starts_with("udf") => return,
+        Flow::Stop => i.flow = Flow::Next,
+        Flow::Next | Flow::Return | Flow::IndirectJump { .. } => {
+            // Skipped, it keeps the old values of what it writes.
+            for w in &i.writes {
+                push_unique(&mut i.reads, w.clone());
+            }
+        }
+    }
+    i.cond = Some(cond);
+}
+
+/// Follows Thumb's `it`, which makes the one to four instructions after it conditional. Their own
+/// encodings don't say so.
+#[derive(Debug, Clone, Default)]
+pub struct ItBlock {
+    /// Condition and mask as the processor keeps them; 0 outside such a block.
+    state: u8,
+    /// Where the instruction the state is for starts.
+    next: u64,
+}
+
+impl ItBlock {
+    /// Call with the instructions of a run in address order. One that doesn't follow the last,
+    /// such as a jump's target, is outside the block.
+    pub fn apply(&mut self, i: &mut Insn) {
+        let state = if i.addr == self.next { self.state } else { 0 };
+        self.next = i.end();
+        self.state = match i.ops.as_slice() {
+            [Op::Imm(cond), Op::Imm(mask)] if i.mnemonic.starts_with("it") && mask & 0xf != 0 => ((cond & 0xf) << 4 | mask & 0xf) as u8,
+            _ if state & 7 == 0 => 0,
+            _ => state & 0xe0 | (state << 1) & 0x1f,
+        };
+        // Bytes that aren't a known instruction are shown as data, which has no condition.
+        if state == 0 || i.mnemonic.starts_with('.') {
+            return;
+        }
+        // The short forms that set the flags elsewhere don't in here, also under "always".
+        if i.len == 2 && i.sets_flags && !i.writes.is_empty() {
+            i.sets_flags = false;
+            i.mnemonic.truncate(i.mnemonic.trim_end_matches('s').len());
+        }
+        let Some((cond, suffix)) = arm_condition(state >> 4) else { return };
+        if i.flow != Flow::Stop || i.mnemonic.starts_with("udf") {
+            let at = i.mnemonic.find('.').unwrap_or(i.mnemonic.len());
+            i.mnemonic.insert_str(at, suffix);
+        }
+        run_if(i, cond);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1246,7 +1483,7 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
 
 /// Tracks registers holding known addresses within a straight-line run of AArch64 code, so
 /// `adrp x0, page; add x0, x0, #off` resolves to an address and `ldr x16, [x16, #off]; br x16`
-/// resolves to the pointer slot it jumps through.
+/// resolves to the pointer slot it jumps through. `br x16` right to such an address is a jump there.
 #[derive(Debug, Clone, Default)]
 pub struct ArmConsts {
     vals: [Option<u64>; 32],
@@ -1271,6 +1508,10 @@ impl ArmConsts {
 
     /// Update state with `insn`, adding resolved references and slots to it.
     pub fn apply(&mut self, insn: &mut Insn) {
+        if insn.kind == Kind::Undecoded {
+            // It may write any register.
+            return self.reset();
+        }
         let dst = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
         match insn.kind {
             Kind::Adrp | Kind::Adr => {
@@ -1344,7 +1585,11 @@ impl ArmConsts {
         match insn.flow {
             Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None } => {
                 let r = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
-                if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
+                // How a linker reaches code too far away for a plain jump: it may use x16 and x17 anywhere.
+                let far = r.filter(|r| matches!(r, 16 | 17) && matches!(insn.flow, Flow::IndirectJump { .. }));
+                if let Some(target) = far.and_then(|r| self.vals.get(r).copied().flatten()).filter(|target| target % 4 == 0) {
+                    insn.flow = Flow::Jump { target };
+                } else if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
                     insn.flow = match insn.flow {
                         Flow::IndirectCall { .. } => Flow::IndirectCall { slot: Some(s) },
                         _ => Flow::IndirectJump { slot: Some(s) },

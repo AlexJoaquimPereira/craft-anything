@@ -42,7 +42,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Printable strings (ASCII, UTF-8, UTF-16) in data sections with their addresses and how many places use them. Optional filters: one address, one section (`.rdata`); native_strings_find finds text. Paged.",
             "See the text inside the program.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<StringsParams>,
             native_strings_browse,
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Complete, deterministic search of the program's strings. mode literal or regex; case-insensitive unless case_sensitive. Paged.",
             "Find text inside the program.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<SearchParams>,
             native_strings_find,
@@ -485,20 +485,37 @@ fn native_bookmarks_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     Ok(ToolOutput::Value(json!({"bookmarks": marks})))
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEARCH_SYMBOL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn native_functions_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SearchParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
     let m = Matcher::new(&p.pattern, p.mode, p.case_sensitive)?;
     let st = native(ctx)?;
     let t = ctx.session.active()?;
+    let mut demangled_names = std::collections::BTreeMap::new();
+    for (i, symbol) in st.img.bin.symbols.iter().enumerate() {
+        if i % 4096 == 0 {
+            ctx.cancel.check()?;
+        }
+        #[cfg(test)]
+        SEARCH_SYMBOL_VISITS.set(SEARCH_SYMBOL_VISITS.get() + 1);
+        if let Some(name) = &symbol.demangled {
+            // Symbols can share an address: keep its first demangled name.
+            demangled_names.entry(symbol.addr).or_insert(name.as_str());
+        }
+    }
     let mut rows = Vec::new();
     for (i, f) in st.prog.functions.values().enumerate() {
         if i % 4096 == 0 {
             ctx.cancel.check()?;
         }
         let n = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
-        let demangled = st.img.bin.symbols.iter().find(|s| s.addr == f.entry && s.demangled.is_some()).and_then(|s| s.demangled.clone());
-        if m.is_match(&n) || demangled.as_deref().is_some_and(|d| m.is_match(d)) {
+        let demangled = demangled_names.get(&f.entry).copied();
+        if m.is_match(&n) || demangled.is_some_and(|d| m.is_match(d)) {
             rows.push(json!({"kind": "function", "address": hex(f.entry), "name": n, "demangled": demangled, "size": f.size()}));
         }
     }
@@ -522,6 +539,7 @@ fn native_functions_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         .limitations(
             st.prog.limitations.iter().filter(|(c, _)| c == "function_limit" || c == "instruction_limit").map(|(c, m)| Limitation::new(c.clone(), m.clone())),
         )
+        .limitations(craft_anything_analysis::native::undecoded_anywhere(&st.prog))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -660,6 +678,7 @@ fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .result(json!({"address": hex(a), "name": name_of(t, &st.prog, a), "references_to": items, "total_to": to.len(), "references_from": from}))
         .summary(format!("{a:#x} is referenced from {} places and refers to {}.", to.len(), from.len()))
         .confidence(Confidence::Derived)
+        .limitations(craft_anything_analysis::native::undecoded_anywhere(&st.prog))
         .coverage(cov)
         .location(Location::address(a))
         .limitation(Limitation::new("static_references", "references made through computed pointers at run time are not seen"))
@@ -710,6 +729,54 @@ mod tests {
     use craft_anything_disasm::{Image, Limits, NoControl, Program, Xref, XrefKind};
     use craft_anything_testkit as tk;
     use serde_json::json;
+
+    /// A warm query must not scan every symbol again for each discovered function.
+    #[test]
+    fn function_search_does_not_rescan_the_symbol_inventory() {
+        let visits = |n: usize| {
+            // Our own valid ELF, with ordinary names that have no demangled form.
+            let names: Vec<String> = (0..n).map(|i| format!("search_probe_{i}")).collect();
+            let functions: Vec<(&str, Vec<u8>)> = names.iter().map(|name| (name.as_str(), vec![0xc3])).collect();
+            let e = engine_with("search.elf", &tk::program_facts::elf_with_functions(&functions));
+            let inventory = call(&e, "native_functions_list", json!({"limit": 1}));
+            assert_eq!(inventory["result"]["total"], n);
+            SEARCH_SYMBOL_VISITS.set(0);
+            let result = call(&e, "native_functions_search", json!({"pattern": "search_probe_", "limit": 1}));
+            let steps = SEARCH_SYMBOL_VISITS.get();
+            assert_eq!(result["result"]["functions"], n);
+            assert_eq!(result["result"]["matches"].as_array().unwrap().len(), 1);
+            steps
+        };
+        let small = visits(32);
+        let large = visits(8 * 32);
+        assert!(small > 0, "the query visits the symbol inventory");
+        assert!(large <= 9 * small, "8x as many functions and symbols must not cause quadratic symbol visits: {small} -> {large}");
+    }
+
+    /// Several ELF aliases share an address: the first demangled alias still wins after a rename.
+    #[test]
+    fn function_search_keeps_the_first_demangled_alias_after_a_user_rename() {
+        let elf = tk::program_facts::elf_with_functions(&[
+            ("plain_alias", vec![]),
+            ("_ZN5alpha4work17h1234567890abcdefE", vec![]),
+            ("_ZN4beta4work17h1234567890abcdefE", vec![0xc3]),
+        ]);
+        let e = engine_with("aliases.elf", &elf);
+        let original = call(&e, "native_functions_search", json!({"pattern": "alpha::work"}));
+        assert_eq!(original["result"]["functions"], 1);
+        let hit = &original["result"]["matches"][0];
+        assert_eq!(hit["demangled"], "alpha::work");
+        call(&e, "native_name_set", json!({"address": hit["address"], "name": "renamed_function"}));
+
+        let renamed = call(&e, "native_functions_search", json!({"pattern": "alpha::work"}));
+        assert_eq!(renamed["result"]["functions"], 1, "a user name does not hide the selected demangled alias");
+        assert_eq!(renamed["result"]["matches"][0]["name"], "renamed_function");
+        assert_eq!(renamed["result"]["matches"][0]["demangled"], "alpha::work");
+        let user_name = call(&e, "native_functions_search", json!({"pattern": "renamed_function"}));
+        assert_eq!(user_name["result"], renamed["result"]);
+        let later_alias = call(&e, "native_functions_search", json!({"pattern": "beta::work"}));
+        assert_eq!(later_alias["result"]["functions"], 0, "a later demangled alias must not replace the first");
+    }
 
     #[test]
     fn listings_and_searches() {

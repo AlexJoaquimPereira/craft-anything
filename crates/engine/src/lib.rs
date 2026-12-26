@@ -47,7 +47,7 @@ pub use registry::Registry;
 pub use session::Session;
 pub use settings::{Mode, Settings};
 pub use target::{Target, TargetKind};
-pub use tool::{AGENT_ENV, Caller, CancelToken, Ctx, Effects, Progress, Requires, ToolOutput, ToolSpec, Toolset};
+pub use tool::{AGENT_ENV, Caller, CancelToken, CliRunMode, Ctx, Effects, Progress, Requires, ToolOutput, ToolSpec, Toolset, agent_env_value, cli_run_mode};
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::{Mutex, MutexGuard};
@@ -285,7 +285,7 @@ impl Engine {
     }
 
     pub fn availability(&self, spec: &ToolSpec, session: &Session) -> Availability {
-        if let Some(no) = clean_room::availability(spec.id, session.clean_room()) {
+        if let Some(no) = clean_room::availability(spec.id, self.registry.is_plugins(spec.id), session.clean_room()) {
             return no;
         }
         match spec.requires {
@@ -402,7 +402,7 @@ impl Engine {
             session.ext.insert(keys);
         }
         if session.clean_room() && !clean_room::allows(spec.id) {
-            return Err(clean_room::refusal(spec.id));
+            return Err(clean_room::refusal(spec.id, self.registry.is_plugins(spec.id)));
         }
         let avail = self.availability(&spec, &session);
         if !avail.available {
@@ -455,8 +455,10 @@ impl Engine {
             self.record_sign_in(spec.id, &output, started_in.as_ref(), &cancel)?;
             return Ok(output);
         }
-        let output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
-        if let ToolOutput::Evidence(ev) = &output {
+        let mut output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
+        if let ToolOutput::Evidence(ev) = &mut output {
+            // The record says it itself, since other tools and reports show it again later.
+            ev.carries_target_content |= spec.effects.contains(Effects::CARRIES_TARGET_CONTENT);
             session.record((**ev).clone())?;
         }
         Ok(output)

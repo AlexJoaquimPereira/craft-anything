@@ -3,6 +3,7 @@ name = "craft-anything-disasm"
 description = "Craft Anything's own native engine: decoding, functions, control flow, references, pseudo-C"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

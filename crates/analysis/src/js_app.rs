@@ -35,11 +35,13 @@ pub struct AppInput {
 pub struct AppOptions {
     pub limits: js::Limits,
     pub max_nodes: usize,
+    /// Analyse the scripts in `node_modules` folders too.
+    pub include_node_modules: bool,
 }
 
 impl Default for AppOptions {
     fn default() -> Self {
-        AppOptions { limits: js::Limits::default(), max_nodes: 25_000 }
+        AppOptions { limits: js::Limits::default(), max_nodes: 25_000, include_node_modules: false }
     }
 }
 
@@ -305,7 +307,7 @@ fn is_remote_load(target: &str) -> bool {
 }
 
 /// Whether `path` sits in a `node_modules` folder (a whole directory segment, not `my_node_modules`).
-fn in_node_modules(path: &str) -> bool {
+pub fn in_node_modules(path: &str) -> bool {
     path.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|s| s == "node_modules"))
 }
 
@@ -376,7 +378,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The one app file whose path is `t` or ends with `/t`. Dependency files under
-    /// `node_modules/` and declaration files are never analysed as modules, so they never match.
+    /// `node_modules/` aren't the app's own and declaration files aren't modules: neither matches.
     fn unique_tail(&self, t: &str) -> TailMatch<'a> {
         if t.is_empty() {
             return TailMatch::None;
@@ -528,6 +530,18 @@ fn module_id(path: &str) -> String {
     format!("module:{path}")
 }
 
+/// Most rows kept of each list that shows where something is used: endpoints, routes and the like.
+const MAX_ROWS: usize = 10_000;
+
+/// Adds a row to one of these lists, or counts it under the list's name when the list is full.
+fn push_row(out: &mut Vec<Value>, dropped: &mut BTreeMap<&'static str, usize>, list: &'static str, row: impl FnOnce() -> Value) {
+    if out.len() < MAX_ROWS {
+        out.push(row());
+    } else {
+        *dropped.entry(list).or_default() += 1;
+    }
+}
+
 fn fn_id(module: &str, name: &str, line: u32) -> String {
     format!("fn:{module}#{name}@{line}")
 }
@@ -559,7 +573,15 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         input.files.iter().filter(|f| f.path.ends_with("package.json") && (f.path == "package.json" || f.path.ends_with("/package.json"))).collect();
     pkgs.sort_by_key(|f| (in_node_modules(&f.path), f.path.matches('/').count()));
     for f in &pkgs {
-        let Ok(v) = serde_json::from_slice::<Value>(&f.bytes) else { continue };
+        let v = match serde_json::from_slice::<Value>(&f.bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                if !in_node_modules(&f.path) {
+                    g.limitations.push(("package.json".into(), format!("{} is not valid JSON: {e}", f.path)));
+                }
+                continue;
+            }
+        };
         if in_node_modules(&f.path) {
             if vendor_pkgs.len() < 5000 {
                 vendor_pkgs.push(json!({"name": v.get("name"), "version": v.get("version"), "source": "package-json", "path": f.path}));
@@ -586,7 +608,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         if i % 8 == 0 && cancelled() {
             return Err(Cancelled);
         }
-        if in_node_modules(&f.path) {
+        if in_node_modules(&f.path) && !opts.include_node_modules {
             continue;
         }
         if is_script(&f.path) {
@@ -616,6 +638,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         }
     }
 
+    // The app's own modules come first, with the facts found in them: a cap cuts the dependencies'.
+    analysed.sort_by_key(|a| in_node_modules(&a.path));
+    let own_modules = analysed.partition_point(|a| !in_node_modules(&a.path));
+
     let mut b =
         Builder { nodes: Vec::new(), index: HashMap::new(), edges: BTreeSet::new(), max_nodes: opts.max_nodes.max(16), dropped_nodes: 0, dropped_edges: 0 };
     let pkg_node = g.package.as_ref().map(|p| {
@@ -625,11 +651,14 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let pkg_node = pkg_node.flatten();
 
     // Module nodes first (so they survive a node cap).
-    for a in &analysed {
-        let kind = if a.html.is_some() { "html" } else { "module" };
-        let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
-        b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
-    }
+    let module_nodes = |b: &mut Builder, modules: &[Analysed]| {
+        for a in modules {
+            let kind = if a.html.is_some() { "html" } else { "module" };
+            let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
+            b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
+        }
+    };
+    module_nodes(&mut b, &analysed[..own_modules]);
 
     // ---- entry points and roles ----
     let main = g
@@ -698,9 +727,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             }
         }
     }
-    let has_electron = analysed.iter().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
+    let own = || analysed.iter().filter(|a| !in_node_modules(&a.path));
+    let has_electron = own().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
         || g.package.as_ref().is_some_and(|p| !p.get("electron_dependency").unwrap_or(&Value::Null).is_null());
-    let pages: Vec<String> = if has_electron { Vec::new() } else { analysed.iter().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
+    let pages: Vec<String> = if has_electron { Vec::new() } else { own().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
 
     let starts_worker = |kind: &str| matches!(kind, "worker" | "service-worker" | "utility-process");
     let assign = |roots: &[String], role: &str, roles: &mut HashMap<String, String>| {
@@ -773,14 +803,18 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
 
     // ---- per-module facts into the graph ----
     let mut channels: BTreeMap<String, IpcChannel> = BTreeMap::new();
+    let mut dropped_rows: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut exposed_keys: Vec<ExposedKey> = Vec::new();
-    let mut bundlers: BTreeSet<String> = BTreeSet::new();
+    let bundlers: BTreeSet<String> = own().flat_map(|a| a.bundle.bundlers.iter().cloned()).collect();
     let mut dynamic_channels = 0usize;
     // Calls like `window.api.invoke("channel")` only count when `api` is an exposed bridge key.
     let bridge_keys: BTreeSet<String> = analysed.iter().flat_map(|a| a.facts.exposed.iter().filter_map(|e| e.key.clone())).collect();
-    for a in &analysed {
+    for (i, a) in analysed.iter().enumerate() {
         if cancelled() {
             return Err(Cancelled);
+        }
+        if i == own_modules {
+            module_nodes(&mut b, &analysed[i..]);
         }
         let m = a.path.as_str();
         let mid = module_id(m);
@@ -943,33 +977,29 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             };
             let eid = b.node(format!("endpoint:{label}"), "endpoint", label.clone(), None, None, json!({"api": e.api, "literal": e.literal}));
             b.edge(Some(&fnode(e.function.as_deref())), eid.as_deref(), if e.api == "literal" { "mentions" } else { "requests" });
-            if g.endpoints.len() < 10_000 {
-                g.endpoints.push(json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role}));
-            }
+            let row = || json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role});
+            push_row(&mut g.endpoints, &mut dropped_rows, "endpoints", row);
         }
         for r in &f.routes {
             let rid = b.node(format!("route:{}", r.path), "route", r.path.clone(), Some(m), Some(r.line), json!({"source": r.source, "method": r.method}));
             b.edge(Some(&mid), rid.as_deref(), "declares-route");
-            if g.routes.len() < 10_000 {
-                g.routes.push(json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line}));
-            }
+            let row = || json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line});
+            push_row(&mut g.routes, &mut dropped_rows, "routes", row);
         }
         for o in &f.api_operations {
-            if g.api_operations.len() < 10_000 {
-                g.api_operations.push(json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role}));
-            }
+            let row = || json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role});
+            push_row(&mut g.api_operations, &mut dropped_rows, "api_operations", row);
         }
-        for (list, kind, out) in [(&f.storage, "storage", &mut g.storage), (&f.effects, "effect", &mut g.effects)] {
-            for u in list {
+        for (uses, kind, list, out) in [(&f.storage, "storage", "storage", &mut g.storage), (&f.effects, "effect", "effects", &mut g.effects)] {
+            for u in uses {
                 let label = match &u.arg {
                     Some(a) if kind == "storage" => format!("{} {a}", u.api),
                     _ => u.api.clone(),
                 };
                 let nid = b.node(format!("{kind}:{label}"), kind, label, None, None, Value::Null);
                 b.edge(Some(&fnode(u.function.as_deref())), nid.as_deref(), "uses");
-                if out.len() < 10_000 {
-                    out.push(json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role}));
-                }
+                let row = || json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role});
+                push_row(out, &mut dropped_rows, list, row);
             }
         }
         for e in &f.events {
@@ -990,9 +1020,6 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             g.vendors.push(json!({"name": v.name, "version": v.version, "source": v.source, "module": m}));
         }
         // Bundles.
-        for bn in &a.bundle.bundlers {
-            bundlers.insert(bn.clone());
-        }
         let mut bundle_modules = Vec::new();
         for bm in &a.bundle.modules {
             let bid = b.node(
@@ -1168,7 +1195,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     for (p, _) in &input.listing {
         let path = unprefixed(p);
         if let Some(script) = path.strip_suffix(".map")
-            && !in_node_modules(path)
+            && (opts.include_node_modules || !in_node_modules(path))
             && !g.source_maps.iter().any(|s| s.resolved.as_deref() == Some(path))
         {
             let mut r = SourceMapRef { script: script.to_string(), resolved: Some(path.to_string()), present: true, ..Default::default() };
@@ -1220,6 +1247,10 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
                 b.max_nodes.saturating_mul(4)
             ),
         ));
+    }
+    if !dropped_rows.is_empty() {
+        let lists: Vec<String> = dropped_rows.iter().map(|(list, n)| format!("{list} ({n})")).collect();
+        g.limitations.push(("list_cap".into(), format!("Each list holds {MAX_ROWS} rows at most. Rows left out: {}.", lists.join(", "))));
     }
     let lexed = g.modules.iter().filter(|m| m.parse_mode == Some(js::ParseMode::Lexer)).count();
     if lexed > 0 {
@@ -1504,6 +1535,22 @@ mod tests {
         let (_, message) = g.limitations.iter().find(|(k, _)| k == "facts_truncated").expect("facts_truncated limitation");
         assert!(message.contains("imports"), "{message}");
         assert!(!g.edges.iter().any(|e| e.from == "module:main.js" && e.to == "module:lost.js"));
+    }
+
+    /// A malformed application manifest is named in the limitations; a malformed vendor one stays quiet.
+    #[test]
+    fn malformed_package_json_is_reported_only_outside_node_modules() {
+        let app = graph_of(vec![("package.json", "{not json".into()), ("main.js", String::new())]);
+        let (_, message) = app.limitations.iter().find(|(k, _)| k == "package.json").expect("package.json limitation");
+        let parse_error = serde_json::from_slice::<serde_json::Value>(b"{not json").unwrap_err();
+        assert_eq!(message, &format!("package.json is not valid JSON: {parse_error}"));
+
+        let vendor = graph_of(vec![
+            ("package.json", r#"{"name":"app","main":"main.js"}"#.into()),
+            ("node_modules/dep/package.json", "{not json".into()),
+            ("main.js", String::new()),
+        ]);
+        assert!(!vendor.limitations.iter().any(|(k, _)| k == "package.json"), "{:?}", vendor.limitations);
     }
 
     #[test]

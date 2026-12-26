@@ -8,10 +8,11 @@ const fn p(input: f64, output: f64, cache_read: f64) -> Price {
     Price { input_per_mtok: input, output_per_mtok: output, cache_read_per_mtok: Some(cache_read), cache_write_per_mtok: None }
 }
 
-/// Built-in list prices (USD per million tokens, first-party API rates, checked 2026-10).
+/// Built-in list prices (USD per million tokens, first-party API rates, checked 2026-10; Opus 5.6 2026-12-22).
 pub fn builtin(model: &str) -> Option<Price> {
     let m = model.rsplit('/').next().unwrap_or(model);
     Some(match m {
+        "claude-opus-5-6" => p(4.0, 20.0, 0.20),
         "claude-opus-5-5" => p(4.0, 20.0, 0.20),
         "claude-sonnet-5-5" => p(2.0, 10.0, 0.20),
         "claude-haiku-5-5" => p(0.10, 0.50, 0.01),

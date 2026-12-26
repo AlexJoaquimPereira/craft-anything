@@ -7,7 +7,8 @@ use super::artifact_tools::{
     unlisted_note, unlisted_under, walk_dir, write_new_file,
 };
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_analysis::web_har::{HarOptions, inspect_har};
+use craft_anything_analysis::web_har::{HarOptions, contains_hidden_value, inspect_har};
+use craft_anything_analysis::web_openapi::export_openapi;
 use craft_anything_analysis::web_scripts::{
     ExtractedScripts, ScriptBudget, parse_map, plan_layout, scripts_from_capture_within, scripts_from_har_within, trace_location,
 };
@@ -39,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Map a position in generated (bundled/minified) JavaScript back to its original file, line, column and name through a source map (a .map file, a script's sourceMappingURL, or an inline data: map). Lines are 1-based, columns 0-based UTF-16. Returns every original position at that point and nearby original source when the map embeds it.",
             beginner: "Turn a location in squashed website code back into the original source file and line.",
             toolset: Toolset::Javascript,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<TraceLocationParams>,
             run: js_source_locate,
@@ -50,10 +51,21 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Read a HAR capture offline: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values). Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers.",
             beginner: "Understand which servers an app talked to and what it asked for, from a saved recording, without exposing passwords or cookies.",
             toolset: Toolset::Formats,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<NetworkCaptureParams>,
             run: web_recording_show,
+        },
+        ToolSpec {
+            id: "web_openapi_export",
+            title: "Export the observed API as OpenAPI",
+            summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and every path segment becomes a {segment_1}, {segment_2}... parameter, versions and common words included, unless you list it in literal_segments; a listed word that matches a hidden value is dropped and only counted. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
+            beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
+            toolset: Toolset::Formats,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<OpenApiExportParams>,
+            run: web_openapi_export,
         },
         ToolSpec {
             id: "js_sources_restore",
@@ -113,7 +125,7 @@ fn web_scripts_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         (None, Some(path)) => {
             let path = abs_path(path, "capture_path")?;
             let bytes = read_capped(&path, 512 * 1024 * 1024)?;
-            let v: Value = serde_json::from_slice(&bytes).map_err(|e| ToolError::invalid(format!("{} is not JSON: {e}", path.display())))?;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|e| ToolError::invalid(format!("capture is not JSON: {e}")))?;
             let s = if v.pointer("/log/entries").is_some() {
                 // The HAR reader parses the bytes itself; don't hold this copy meanwhile.
                 drop(v);
@@ -211,7 +223,7 @@ fn js_source_locate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             let path = abs_path(s, "script_path")?;
             let text = String::from_utf8_lossy(&read_capped(&path, 256 * 1024 * 1024)?).into_owned();
             let url = craft_anything_formats::sourcemap::find_source_mapping_url(&text).ok_or_else(|| {
-                ToolError::new(ErrorCode::FeatureMissing, format!("{} has no sourceMappingURL comment", path.display()))
+                ToolError::new(ErrorCode::FeatureMissing, "script has no sourceMappingURL comment")
                     .with_remediation("Pass source_map_path if you have the map file.")
             })?;
             if url.starts_with("data:") {
@@ -294,29 +306,51 @@ fn default_entry_limit() -> usize {
     50
 }
 
-fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: NetworkCaptureParams = parse_params(params)?;
-    let path = abs_path(&p.path, "path")?;
-    let bytes = read_capped(&path, 512 * 1024 * 1024)?;
-    let looks_json = bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
+/// Read a capture file and refuse formats the built-in engine does not read.
+/// An error from reading the capture that does not repeat a hidden value, which the capture's path
+/// may contain: the code stays, and the words become generic.
+fn without_hidden_values(e: ToolError, hidden: &[String]) -> ToolError {
+    let text = format!("{} {} {:?}", e.message, e.remediation.as_deref().unwrap_or(""), e.details);
+    if !contains_hidden_value(&text, hidden) {
+        return e;
+    }
+    let mut safe = ToolError::new(e.code, "The capture could not be read.");
+    safe.remediation = Some("Check that the capture path is absolute and names a regular file you can read.".into());
+    safe
+}
+
+fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>), ToolError> {
+    let (path, bytes) = abs_path(path_text, "path")
+        .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
+        .map_err(|e| without_hidden_values(e, hidden))?;
+    // The HAR parser accepts a UTF-8 byte order mark, so auto-detection looks past one.
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let looks_json = text.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let mitm_name = lower.ends_with(".mitm") || lower.ends_with(".flow") || lower.ends_with(".flows");
-    if p.format == CaptureFormat::Mitmproxy || (p.format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
+    if format == CaptureFormat::Mitmproxy || (format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
         return Err(ToolError::new(ErrorCode::FeatureMissing, "native mitmproxy flow files are not read by the built-in engine yet")
             .with_remediation("Export the flows to HAR first (in mitmproxy: `mitmdump -nr flows.mitm --set hardump=capture.har`), then inspect the HAR."));
     }
+    Ok((path, bytes))
+}
+
+fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: NetworkCaptureParams = parse_params(params)?;
+    let (path, bytes) = read_har_file(&p.path, p.format, &p.hidden_values)?;
     let limit = p.limit.clamp(1, 1000);
     let opts = HarOptions { hidden_values: p.hidden_values.clone(), offset: p.offset, limit, record_numbers: p.record_numbers.clone(), max_entries: 500_000 };
     let r = inspect_har(&bytes, &opts).map_err(|e| {
-        ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", path.display()))
-            .with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
+        let shown = path.to_string_lossy();
+        let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
     })?;
     let total = r["entries_total"].as_u64().unwrap_or(0);
     let shown = r["entries"].as_array().map_or(0, Vec::len) as u64;
     let file_digest = sha256_hex(&bytes);
     // A file whose digest is itself a declared secret must not leak through the subject.
     let digest_is_secret = p.hidden_values.contains(&file_digest);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !p.hidden_values.iter().any(|s| !s.is_empty() && n.contains(s.as_str())));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
     let summary = format!(
         "{} requests to {} host(s); {} API operation(s); statuses {}.",
         r["summary"]["entries"],
@@ -345,6 +379,82 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     .limitation(Limitation::new("historical", "A recording shows what happened once, not every request the app can make."))
     .coverage(coverage);
     if total == 0 {
+        b = b.limitation(Limitation::new("empty", "The capture has no entries."));
+    }
+    Ok(ToolOutput::evidence(b.build()?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// web_openapi_export
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenApiExportParams {
+    /// Absolute path of the HAR capture.
+    pub path: String,
+    #[serde(default)]
+    pub format: CaptureFormat,
+    /// Values to redact wherever they appear (tokens, emails, ids). Only their count is recorded.
+    #[serde(default)]
+    pub hidden_values: Vec<String>,
+    /// Path segments to keep as written (for example `api`, `v1`, `users`). Every other segment
+    /// becomes `{segment_N}`. An entry that matches a hidden value is dropped and only counted.
+    #[serde(default)]
+    pub literal_segments: Vec<String>,
+}
+
+fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: OpenApiExportParams = parse_params(params)?;
+    let (path, bytes) = read_har_file(&p.path, p.format, &p.hidden_values)?;
+    let r = export_openapi(&bytes, &p.hidden_values, &p.literal_segments, 500_000).map_err(|e| {
+        let shown = path.to_string_lossy();
+        let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
+    })?;
+    let docs = r["documents"].as_array().map_or(0, Vec::len);
+    let operations: u64 = r["documents"].as_array().into_iter().flatten().filter_map(|d| d["operations"].as_u64()).sum();
+    let read = r["entries_read"].as_u64().unwrap_or(0);
+    let file_digest = sha256_hex(&bytes);
+    let digest_is_secret = p.hidden_values.contains(&file_digest);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
+    let skipped = r["entries_skipped"]["unsupported_method"].as_u64().unwrap_or(0) + r["entries_skipped"]["no_host"].as_u64().unwrap_or(0);
+    let truncated = r["truncated"].as_bool().unwrap_or(false);
+    let r_rejected = r["literal_segments"]["rejected_as_hidden_values"].as_u64().unwrap_or(0);
+    let coverage = if skipped == 0 && !truncated {
+        Coverage { status: CoverageStatus::Complete, examined: Some(read), total: Some(read), next_offset: None }
+    } else {
+        Coverage { status: CoverageStatus::Partial, examined: Some(read.saturating_sub(skipped)), total: Some(read + u64::from(truncated)), next_offset: None }
+    };
+    let mut b =
+        EvidenceBuilder::new("web_openapi_export", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
+            .params(json!({"format": "har", "sensitive_value_declarations": p.hidden_values.len(), "literal_segments": r["literal_segments"]["applied"], "literal_segments_rejected_as_hidden_values": r["literal_segments"]["rejected_as_hidden_values"]}))
+            .result(r)
+            .summary(format!("{operations} operation(s) on {docs} host(s) from {read} request(s)."))
+            .confidence(Confidence::Observed)
+            .authority(Authority::EarlierRecord)
+            .limitation(Limitation::new(
+                "values_not_kept",
+                "Body values, cookies and credentials are deliberately not kept; only shapes and sample counts are written.",
+            ))
+            .limitation(Limitation::new(
+                "historical",
+                "A recording shows what happened once: fields never seen are absent, and a field seen in every sample may still be optional on the server.",
+            ))
+            .limitation(Limitation::new("array_fields", "Fields inside arrays are never marked required: the outline merges the elements."))
+            .coverage(coverage);
+    if r_rejected > 0 {
+        b = b.limitation(Limitation::new(
+            "literal_segments_dropped",
+            "Entries of literal_segments that match a hidden value were dropped, so those path segments stay parameters.",
+        ));
+    }
+    if skipped > 0 {
+        b = b.limitation(Limitation::new(
+            "skipped_requests",
+            "Requests with a method OpenAPI cannot describe, or no host, are left out; the counts are in entries_skipped.",
+        ));
+    }
+    if read == 0 {
         b = b.limitation(Limitation::new("empty", "The capture has no entries."));
     }
     Ok(ToolOutput::evidence(b.build()?))
@@ -485,6 +595,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     // that by repeating every expanded root in its retained outputs.
     let mut source_budget = craft_anything_formats::sourcemap::InventoryLimits::default();
     let mut originals_truncated = false;
+    let mut maps_elsewhere = false;
     for (n, (rel, abs)) in inputs.iter().enumerate() {
         ctx.cancel.check()?;
         ctx.report(Some(n as f32 / inputs.len() as f32), format!("Recovering {rel}"));
@@ -539,11 +650,22 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             }
             // Originals embedded in a source map.
             if let Some(map) = find_map(abs, a.facts.source_map_url.as_deref()) {
-                for i in 0..map.sources.len() as u32 {
-                    let (Some(src), Some(content)) = (map.source_path(i), map.source_content(i)) else { continue };
-                    if map.ignore_list.contains(&i) || src.contains("node_modules") {
-                        continue;
-                    }
+                let mut maps = Vec::new();
+                with_sections(&map, &mut maps);
+                // Files of their own that the sections name aren't read.
+                let elsewhere: usize = maps.iter().map(|map| map.external_sections).sum();
+                if elsewhere > 0 {
+                    maps_elsewhere = true;
+                    notes.push(format!("{rel}: {elsewhere} part(s) of its source map are in other files, whose original sources were left out"));
+                }
+                let sources = maps.into_iter().flat_map(|map| {
+                    let ignored: std::collections::BTreeSet<u32> = map.ignore_list.iter().copied().collect();
+                    (0..map.sources.len() as u32).map(move |at| (map, at, ignored.contains(&at)))
+                });
+                for (i, (map, at, ignored)) in sources.enumerate() {
+                    ctx.cancel.check()?;
+                    let Some(content) = map.source_content(at).filter(|_| !ignored) else { continue };
+                    let Some(src) = map.source_path(at).filter(|src| !src.contains("node_modules")) else { continue };
                     let target = format!("sources/{}/{}", stem.trim_end_matches(".js"), safe_module_path(&src, ""));
                     let retained = src.len().saturating_add(target.len());
                     if source_budget.max_sources == 0 || retained > source_budget.max_bytes {
@@ -585,7 +707,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         out.display()
     );
     let mut coverage = Coverage::page(page.len() as u64, outputs.len() as u64, p.offset as u64);
-    if originals_truncated || !unlisted.is_empty() {
+    if originals_truncated || maps_elsewhere || !unlisted.is_empty() {
         coverage.status = CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_sources_restore", Subject { kind: "javascript".into(), sha256: None, name: Some(p.path.clone()) }, env(ctx))
@@ -621,6 +743,14 @@ fn recovery_path_conflicts(root: &Path, components: &[String]) -> bool {
         }
     }
     false
+}
+
+/// `map` and the maps in its sections, in order: an index map keeps its sources in those.
+fn with_sections<'a>(map: &'a craft_anything_formats::sourcemap::SourceMap, out: &mut Vec<&'a craft_anything_formats::sourcemap::SourceMap>) {
+    out.push(map);
+    for (_, _, section) in &map.sections {
+        with_sections(section, out);
+    }
 }
 
 fn find_map(script: &Path, url: Option<&str>) -> Option<craft_anything_formats::sourcemap::SourceMap> {
@@ -810,6 +940,35 @@ mod tests {
         );
     }
 
+    /// An index map, as bundlers write for a file joined from several, has its sources in sections.
+    #[test]
+    fn recover_writes_the_originals_of_every_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app.js");
+        std::fs::write(&input, "export const compiled = 1;\n").unwrap();
+        let part = |source: &str| json!({"version": 3, "sources": ["src/main.js", "lib.js"], "sourcesContent": [source, "ignored"], "ignoreList": [1], "names": [], "mappings": ""});
+        let at = |line: u32| json!({"line": line, "column": 0});
+        let nested = json!({"version": 3, "sections": [{"offset": at(0), "map": part("two")}]});
+        let map = json!({"version": 3, "sections": [
+            {"offset": at(0), "map": part("one")},
+            {"offset": at(5), "map": nested},
+            {"offset": at(7), "map": part("three")},
+            {"offset": at(9), "url": "fourth.js.map"},
+        ]});
+        std::fs::write(input.with_extension("js.map"), serde_json::to_vec(&map).unwrap()).unwrap();
+        let out = dir.path().join("recovered");
+        let result = call(&Engine::new(crate::testing::session()), "js_sources_restore", json!({"path": input, "output_directory": out})).unwrap();
+        let outputs = result["result"]["outputs"].as_array().unwrap();
+        let written: Vec<String> = outputs
+            .iter()
+            .filter(|o| o["kind"] == "original-source")
+            .map(|o| std::fs::read_to_string(out.join(o["path"].as_str().unwrap())).unwrap())
+            .collect();
+        assert_eq!(written, ["one", "two", "three"], "{outputs:?}");
+        assert!(result["result"]["notes"][0].as_str().unwrap().contains("1 part(s) of its source map"), "{}", result["result"]["notes"]);
+        assert_eq!(result["coverage"]["status"], "partial");
+    }
+
     /// A long shared source root must not let the recovery manifest retain more expanded path
     /// text than the source-map inventory budget. A 64 KiB root and 1,200 tiny sources are only
     /// about 75 KiB of JSON, but would otherwise retain about 78 MiB of paths.
@@ -947,6 +1106,102 @@ mod tests {
         assert_eq!(r["result"]["original_positions"][0]["line"], 3);
         assert_eq!(r["result"]["original_positions"][0]["name"], "start");
         assert!(call(&e, "js_source_locate", json!({"script_path": dir.path().join("app.js"), "line": 0})).is_err());
+    }
+
+    #[test]
+    fn openapi_export_describes_each_host_without_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let har = json!({"log": {"version": "1.2", "entries": [
+            {"request": {"method": "GET", "url": "https://a.test/api/notes/1", "headers": []},
+             "response": {"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{\"id\":1,\"title\":\"private diary\"}"}}},
+            {"request": {"method": "GET", "url": "https://a.test/api/notes/2", "headers": []},
+             "response": {"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{\"id\":2}"}}}
+        ]}});
+        let hp = dir.path().join("cap.har");
+        std::fs::write(&hp, serde_json::to_vec(&har).unwrap()).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let r = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"]})).unwrap();
+        assert_eq!(r["subject"]["name"], "cap.har");
+        assert!(r["result"]["documents"][0]["openapi"]["paths"]["/api/notes/{n}"].is_object());
+        let hidden = call(&e, "web_openapi_export", json!({"path": hp, "literal_segments": ["api", "notes"], "hidden_values": ["notes"]})).unwrap();
+        assert!(!hidden.to_string().contains("notes"), "{hidden}");
+        assert_eq!(hidden["params"]["literal_segments"], json!(["api"]));
+        assert_eq!(hidden["params"]["literal_segments_rejected_as_hidden_values"], 1);
+        assert!(hidden["limitations"].to_string().contains("literal_segments_dropped"), "{hidden}");
+        assert!(!r.to_string().contains("private diary"));
+        // A HAR saved with a byte order mark is still detected as HAR.
+        let marked = dir.path().join("marked.har");
+        std::fs::write(&marked, [b"\xef\xbb\xbf".as_slice(), &serde_json::to_vec(&har).unwrap()].concat()).unwrap();
+        assert!(call(&e, "web_openapi_export", json!({"path": marked})).is_ok());
+        let doc = &r["result"]["documents"][0]["openapi"];
+        let schema = &doc["paths"].as_object().unwrap().values().next().unwrap()["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], json!(["id"]));
+        let mitm = dir.path().join("flows.mitm");
+        std::fs::write(&mitm, b"\x00\x01binary").unwrap();
+        assert_eq!(call(&e, "web_openapi_export", json!({"path": mitm})).unwrap_err().code, ErrorCode::FeatureMissing);
+    }
+
+    #[test]
+    fn capture_paths_do_not_expose_hidden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private%40example.com.har");
+        let e = Engine::new(crate::testing::session());
+        for id in ["web_openapi_export", "web_recording_show"] {
+            std::fs::write(&path, b"{invalid").unwrap();
+            let err = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap_err();
+            assert!(!format!("{err:?}").contains("private%40example.com"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn capture_read_errors_do_not_expose_hidden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let missing = dir.path().join("private-name.har");
+        let cases = [("a relative path", json!("private-name/capture.har")), ("a missing file", json!(missing)), ("a folder", json!(dir.path()))];
+        for id in ["web_openapi_export", "web_recording_show"] {
+            for (what, path) in &cases {
+                let hidden = if *what == "a folder" { dir.path().file_name().unwrap().to_string_lossy().into_owned() } else { "private-name".to_string() };
+                let params = json!({"path": path, "hidden_values": [hidden]});
+                let err = call(&e, id, params.clone()).unwrap_err();
+                assert!(!format!("{err:?}").contains(&hidden), "{id}, {what}: {err:?}");
+                // Without the declaration the same call still says what went wrong.
+                let plain = call(&e, id, json!({"path": path})).unwrap_err();
+                assert_eq!(plain.code, err.code, "{id}, {what}: the code is kept");
+            }
+        }
+    }
+
+    #[test]
+    fn script_errors_do_not_disclose_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-path.json");
+        let e = Engine::new(crate::testing::session());
+        std::fs::write(&path, b"{invalid").unwrap();
+        let err = call(&e, "web_scripts_save", json!({"capture_path": path, "output_directory": dir.path().join("out")})).unwrap_err();
+        assert!(!format!("{err:?}").contains("private-path"), "{err:?}");
+    }
+
+    #[test]
+    fn source_map_errors_do_not_disclose_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-path.json");
+        let e = Engine::new(crate::testing::session());
+        std::fs::write(&path, b"const x = 1;").unwrap();
+        let err = call(&e, "js_source_locate", json!({"script_path": path, "line": 1})).unwrap_err();
+        assert!(!format!("{err:?}").contains("private-path"), "{err:?}");
+    }
+
+    #[test]
+    fn capture_filename_does_not_expose_encoded_hidden_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private%40example.com.har");
+        let e = Engine::new(crate::testing::session());
+        for id in ["web_openapi_export", "web_recording_show"] {
+            std::fs::write(&path, b"{\"log\":{\"version\":\"1.2\",\"entries\":[]}}").unwrap();
+            let result = call(&e, id, json!({"path": path, "hidden_values": ["private@example.com"]})).unwrap();
+            assert!(!result.to_string().contains("private%40example.com"), "{result}");
+        }
     }
 
     #[test]

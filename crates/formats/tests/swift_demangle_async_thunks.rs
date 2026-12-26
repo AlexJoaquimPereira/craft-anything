@@ -71,6 +71,29 @@ fn a_type_or_a_metadata_accessor_is_an_operand() {
     assert_eq!(dm("$s4main1AVMaTQ_"), "(0) await resume partial function for type metadata accessor for main.A");
 }
 
+/// The functions the compiler adds for one marked `@backDeployed`, their async parts, and the other
+/// kinds after `Tw`. From a small library and a program that uses it, built with Apple Swift 6.4.4,
+/// and two constructed ones; expected text from `swift-demangle`.
+#[test]
+fn functions_added_beside_another_name_it() {
+    assert_eq!(dm("_$s7lending5ShelfV4room3forS2i_tFTwb"), "back deployment thunk for lending.Shelf.room(for: Swift.Int) -> Swift.Int");
+    assert_eq!(dm("_$s7lending5ShelfV6isFullSbvgTwB"), "back deployment fallback for lending.Shelf.isFull.getter : Swift.Bool");
+    assert_eq!(
+        dm("_$s7lending5fetchyS2iYaKFTwbTQ1_"),
+        "(2) await resume partial function for back deployment thunk for lending.fetch(Swift.Int) async throws -> Swift.Int"
+    );
+    assert_eq!(
+        dm("_$s7lending5fetchyS2iYaKFTwBTu"),
+        "async function pointer to back deployment fallback for lending.fetch(Swift.Int) async throws -> Swift.Int"
+    );
+    assert_eq!(dm("_$s7lending5fetchyS2iYaKFTwS"), "#_hasSymbol query for lending.fetch(Swift.Int) async throws -> Swift.Int");
+    assert_eq!(dm("$s4main1SV1xSivrTwc"), "coro function pointer to main.S.x.read : Swift.Int");
+    assert_eq!(dm("$s4main1CC1xSivrTwd"), "default override of main.C.x.read : Swift.Int");
+    for symbol in ["$s4main1fyyFTw", "$s4main1fyyFTwa", "$s4main1fyyFTwz", "$syTwb", "$s4main1fTwB"] {
+        assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
+    }
+}
+
 /// Symbols `swift-demangle` leaves as they are: no index, a bad index, an index on `Tu`, or an
 /// index above 2^31 - 1.
 #[test]

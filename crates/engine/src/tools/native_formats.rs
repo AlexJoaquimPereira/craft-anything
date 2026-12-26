@@ -25,7 +25,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "PE32/PE32+ resource tree (type → name → language) with SHA-256 of each item, icon groups, version information and the manifest. Built-in parser. Uses the active target unless path is given.",
             "See a Windows program's icons, version details and other resources.",
             Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<PeResourcesParams>,
             native_pe_resources_list,
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_layout_show",
             "Binary layout",
-            "Sections, segments (ELF program headers), symbols, relocations, linkage and hardening (NX, PIE, RELRO, canary, fortify, CFG…) of an ELF, PE or Mach-O file. detail=summary returns counts and keeps the complete record in the session.",
+            "Sections, segments (ELF program headers), symbols, relocations, linkage and hardening (NX, PIE, RELRO, canary, fortify, CFG…) of an ELF, PE or Mach-O file. detail=summary returns counts and keeps the retained record in the session, including any analysis limits.",
             "See how a program file is built and how well it is hardened.",
             Formats,
             e,
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read a Linux ELF core dump: the signal and its meaning, the faulting address, registers of each thread, the process name and arguments, mapped files, and which file the crash happened in.",
             "Find out why and where a program crashed.",
             Formats,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<CrashParams>,
             native_crash_show,
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "core_evidence_browse",
             "Page through evidence",
-            "View part of a stored (or inline) evidence record: the summary, one part, one row of a list, a page of a list's rows (optionally only the rows matching given field values, cut to chosen fields, with the field names listed), or a part of a function dossier (pseudocode, assembly, basic_blocks, callers, callees, flow_*…), with coverage and next_offset. Nothing is analysed again.",
+            "View part of a stored (or inline) evidence record: the summary, one part, one row of a list, a page of a list's rows (optionally only the rows matching given field values, cut to chosen fields, with the field names listed), or a part of a function dossier (pseudocode, assembly, basic_blocks, callers, callees, flow_*…), with coverage and next_offset. Keeps the source's analysis limitations and reports its source_coverage separately from page coverage. Nothing is analysed again.",
             "Read a big result a page at a time.",
             Core,
             e,
@@ -302,7 +302,7 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let syms: Vec<Value> = bin.symbols.iter().take(CAP).map(|s| json!({"name": s.name, "demangled": s.demangled, "address": hex(s.addr), "size": s.size, "kind": s.kind, "global": s.global, "weak": s.weak, "defined": s.defined, "dynamic": s.dynamic})).collect();
     let relocs: Vec<Value> =
         bin.relocations.iter().take(CAP).map(|r| json!({"address": hex(r.addr), "kind": r.kind, "symbol": r.symbol, "addend": r.addend})).collect();
-    let linkage = json!({"interpreter": bin.info.get("interpreter"), "libraries": bin.libraries, "soname": bin.info.get("soname"), "rpath": bin.info.get("rpath"), "runpath": bin.info.get("runpath"), "imports": bin.imports.len(), "exports": bin.exports.len()});
+    let linkage = json!({"interpreter": bin.info.get("interpreter"), "libraries": bin.libraries, "soname": bin.info.get("soname"), "rpath": bin.info.get("rpath"), "runpath": bin.info.get("runpath"), "imports": bin.imports.len(), "exports": bin.exports.len() + bin.forwarded_exports.len()});
     let full = json!({
         "format": bin.format,
         "kind": bin.kind,
@@ -317,7 +317,7 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "relocations": relocs,
         "relocation_count": bin.relocation_count,
         "imports": bin.imports,
-        "exports": bin.exports,
+        "exports": bin.export_rows(),
         "mitigations": bin.mitigations,
         "linkage": linkage,
         "info": bin.info,
@@ -337,26 +337,32 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         m.relro.as_deref().unwrap_or("n/a"),
         yn(m.canary)
     );
+    let symbols_capped = bin.symbols.len() > CAP || bin.symbols_truncated;
+    let relocations_capped = bin.relocations.len() > CAP || bin.relocation_count > bin.relocations.len();
     let mut lims = Vec::new();
-    if bin.symbols.len() > CAP || bin.symbols_truncated {
+    if symbols_capped {
         lims.push(Limitation::new("symbols_capped", format!("the record keeps the first {CAP} symbols")));
     }
-    if bin.relocations.len() > CAP || bin.relocation_count > bin.relocations.len() {
+    if relocations_capped {
         lims.push(Limitation::new("relocations_capped", "only part of the relocation list is kept"));
     }
     if bin.format == Format::Pe {
         lims.push(Limitation::new("pe_base_relocations", "PE base relocations are counted by the loader, not listed"));
     }
+    let mut coverage = Coverage::complete(1);
+    if symbols_capped || relocations_capped {
+        coverage.status = craft_anything_evidence::CoverageStatus::Partial;
+    }
     let ev = builder(ctx, "native_layout_show", subject, json!({"path": p.path, "detail": "complete"}))
         .result(full)
         .summary(summary.clone())
         .limitations(lims)
-        .coverage(Coverage::complete(1))
+        .coverage(coverage)
         .location(Location::new("file_offset", "0x0"))
         .build()?;
     if p.detail == Detail::Summary {
         let id = ev.id.clone();
-        let counts = json!({"sections": bin.sections.len(), "segments": bin.segments.len(), "symbols": bin.symbols.len(), "relocations": bin.relocation_count, "imports": bin.imports.len(), "exports": bin.exports.len()});
+        let counts = json!({"sections": bin.sections.len(), "segments": bin.segments.len(), "symbols": bin.symbols.len(), "relocations": bin.relocation_count, "imports": bin.imports.len(), "exports": bin.exports.len() + bin.forwarded_exports.len()});
         let view = ev.summary_view();
         ctx.session.record(ev)?;
         return Ok(ToolOutput::Value(
@@ -733,11 +739,13 @@ fn core_evidence_browse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let at_end = coverage.next_offset.is_none();
     let e = EvidenceBuilder::new("core_evidence_browse", parent.subject.clone(), Environment::builtin(ctx.session.clean_room()))
         .params(params)
-        .result(json!({"from_evidence": parent.id, "from_tool": parent.operation, "shown": shown, "coverage": {"status": status, "examined": coverage.examined, "total": coverage.total, "next_offset": coverage.next_offset, "at_end": at_end}}))
+        .result(json!({"from_evidence": parent.id, "from_tool": parent.operation, "source_coverage": parent.coverage, "shown": shown, "coverage": {"status": status, "examined": coverage.examined, "total": coverage.total, "next_offset": coverage.next_offset, "at_end": at_end}}))
         .summary(format!("Part of {} evidence ({status}).", parent.operation))
         .confidence(parent.confidence)
         .authority(parent.authority)
+        .limitations(parent.limitations.iter().cloned())
         .coverage(coverage)
+        .target_content(parent.carries_target_content)
         .link(parent.id.clone())
         .build()?;
     Ok(ToolOutput::evidence(e))
@@ -838,6 +846,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn triage_keeps_quoted_flutter_markers_as_hints_without_a_verdict() {
+        // #2738: Craft's own native binary contains its detector's strings. They are not an
+        // engine import, a Dart snapshot or an installed Flutter layout.
+        for (name, mut program) in [("sample.exe", tk::pe64()), ("sample.elf", tk::elf64(tk::ElfArch::X86_64, false).0), ("sample.macho", tk::macho64())] {
+            program.extend_from_slice(b"flutter_assets\0flutter_windows.dll\0libflutter_linux_gtk.so\0FlutterMacOS\0FlutterDesktop\0");
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(name);
+            std::fs::write(&path, &program).unwrap();
+            let e = engine_with(name, &program);
+            for params in [json!({}), json!({"path": path})] {
+                let r = call(&e, "core_target_triage", params);
+                let result = &r["result"];
+                assert!(result.get("flutter").is_none(), "{name}: {result}");
+                assert!(result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"), "{name}: {result}");
+                let plain = result["plain_english"].as_str().unwrap();
+                assert!(!plain.contains("Flutter") && !plain.contains("Dart"), "{name}: {plain}");
+                let steps = result["next_steps"].as_array().unwrap();
+                assert!(!steps.iter().any(|s| matches!(s["tool"].as_str(), Some("app_folder_explain" | "android_flutter_identify"))), "{name}: {steps:?}");
+                assert!(steps.iter().any(|s| s["tool"] == "native_functions_list"), "{name}: {steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn triage_recognizes_flutter_engine_imports_without_companion_files() {
+        for (name, program) in [
+            ("runner.exe", tk::flutter::flutter_windows_exe()),
+            ("runner.elf", tk::flutter::flutter_linux_exe()),
+            ("runner.macho", tk::flutter::flutter_macos_exe()),
+        ] {
+            let e = engine_with(name, &program);
+            let r = call(&e, "core_target_triage", json!({}));
+            assert_eq!(r["result"]["flutter"]["confidence"], "observed", "{name}: {}", r["result"]);
+            assert!(r["result"]["flutter"]["files"].as_array().unwrap().is_empty(), "{name}: {}", r["result"]);
+            assert!(r["summary"].as_str().unwrap().contains("Flutter"), "{name}: {}", r["summary"]);
+        }
+    }
+
+    #[test]
     fn flutter_folder_step_opens_the_linux_install_or_enclosing_mac_app() {
         let e = engine_with("craft.exe", &tk::pe64());
         for (folder, runner, mut program) in
@@ -849,6 +896,10 @@ mod tests {
             std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
             program.extend_from_slice(b"flutter_assets");
             std::fs::write(&exe, program).unwrap();
+            let engine = if folder == "installed" { "lib/libflutter_linux_gtk.so" } else { "Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS" };
+            let engine = install.join(engine);
+            std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+            std::fs::write(&engine, tk::flutter::libflutter_so()).unwrap();
             let r = call(&e, "core_target_triage", json!({"path": exe}));
             let step = &r["result"]["next_steps"][0];
             assert_eq!(step["tool"], "app_folder_explain");
@@ -860,20 +911,17 @@ mod tests {
     #[test]
     fn triage_finds_a_flutter_build_beside_a_windows_program() {
         // #2227: data/flutter_assets and data/app.so beside the program are observed and point the
-        // reader at app.so; the same program on its own is only inferred from its text.
+        // reader at app.so; the same program on its own has only a weak text hint (#2738).
         let e = engine_with("craft.exe", &tk::pe64());
         let program = tk::flutter::pe_mentioning_flutter();
         let alone = tempfile::tempdir().unwrap();
         let exe = alone.path().join("localsend_app.exe");
         std::fs::write(&exe, &program).unwrap();
         let r = call(&e, "core_target_triage", json!({"path": exe.to_string_lossy()}));
-        assert_eq!(r["result"]["flutter"]["confidence"], "inferred", "{}", r["result"]);
-        assert_eq!(r["result"]["flutter"]["dart_code"], serde_json::Value::Null);
+        assert!(r["result"].get("flutter").is_none(), "{}", r["result"]);
+        assert!(r["result"]["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"));
         assert_eq!(r["confidence"], "inferred");
-        let step = &r["result"]["next_steps"][0];
-        assert_eq!(step["tool"], "app_folder_explain");
-        assert_eq!(step["args"]["path"], alone.path().display().to_string());
-        assert!(call(&e, "app_folder_explain", step["args"].clone())["result"].is_object());
+        assert!(!r["result"]["next_steps"].as_array().unwrap().iter().any(|s| s["tool"] == "app_folder_explain"));
 
         let built = tempfile::tempdir().unwrap();
         let exe = built.path().join("localsend_app.exe");
@@ -895,7 +943,7 @@ mod tests {
         // A file where the assets folder should be, or a folder named like app.so, isn't the layout.
         let wrong = tempfile::tempdir().unwrap();
         let exe = wrong.path().join("craft.exe");
-        std::fs::write(&exe, tk::pe64()).unwrap();
+        std::fs::write(&exe, program).unwrap();
         std::fs::create_dir_all(wrong.path().join("data").join("app.so")).unwrap();
         std::fs::write(wrong.path().join("data").join("flutter_assets"), b"").unwrap();
         let r = call(&e, "core_target_triage", json!({"path": exe.to_string_lossy()}));
@@ -972,6 +1020,81 @@ mod tests {
         let r = call(&e, "native_pe_resources_list", json!({"path": p.to_string_lossy()}));
         assert_eq!(r["subject"]["name"], "other.exe");
         assert!(call_err(&e, "native_pe_resources_list", json!({"path": "relative.exe"})).message.contains("absolute"));
+    }
+
+    #[test]
+    fn layout_evidence_reports_symbol_and_relocation_caps() {
+        // Our testkit's ELF functions and relocation records, enlarged past the retained lists.
+        let count = 20_001usize;
+        let names: Vec<String> = (0..count).map(|i| format!("function_{i}")).collect();
+        let functions: Vec<_> = names.iter().map(|name| (name.as_str(), vec![0xc3])).collect();
+        let symbols = tk::program_facts::elf_with_functions(&functions);
+        let (mut relocations, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let shoff = u64::from_le_bytes(relocations[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(relocations[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(relocations[60..62].try_into().unwrap()) as usize;
+        let header = (0..shnum).map(|i| shoff + i * shentsize).find(|&at| u32::from_le_bytes(relocations[at + 4..at + 8].try_into().unwrap()) == 4).unwrap();
+        let offset = u64::from_le_bytes(relocations[header + 24..header + 32].try_into().unwrap()) as usize;
+        let entry = relocations[offset..offset + 24].to_vec();
+        let start = relocations.len();
+        for _ in 0..count {
+            relocations.extend_from_slice(&entry);
+        }
+        relocations[header + 24..header + 32].copy_from_slice(&(start as u64).to_le_bytes());
+        relocations[header + 32..header + 40].copy_from_slice(&((count * entry.len()) as u64).to_le_bytes());
+        for (name, bytes, list, limitation) in
+            [("many-symbols.elf", symbols, "symbols", "symbols_capped"), ("many-relocations.elf", relocations, "relocations", "relocations_capped")]
+        {
+            let e = engine_with(name, &bytes);
+            let complete = call(&e, "native_layout_show", json!({}));
+            assert!(complete["result"][list].as_array().unwrap().len() < count, "{name}");
+            assert!(complete["limitations"].as_array().unwrap().iter().any(|l| l["code"] == limitation), "{name}");
+            assert_eq!(complete["coverage"]["status"], "partial", "{name}");
+            let summary = call(&e, "native_layout_show", json!({"detail": "summary"}));
+            assert_eq!(summary["result"]["record"]["coverage"], complete["coverage"], "{name}");
+            assert_eq!(summary["result"]["record"]["limitations"], complete["limitations"], "{name}");
+        }
+    }
+
+    #[test]
+    fn browsed_layout_evidence_keeps_source_limits_and_page_progress() {
+        use craft_anything_evidence::{CoverageStatus, Evidence, Limitation};
+
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("program.elf", &elf);
+        let original = call(&e, "native_layout_show", json!({}));
+        assert_eq!(original["coverage"]["status"], "complete");
+        assert!(original["limitations"].as_array().unwrap().is_empty());
+        let mut parent: Evidence = serde_json::from_value(original).unwrap();
+        let total = parent.result["symbols"].as_array().unwrap().len();
+        assert!(total > 2);
+        // A generic view must keep analysis restrictions, not only native-list cap notices.
+        parent.limitations.push(Limitation::new("runtime_addresses_unavailable", "This file record does not establish live runtime addresses."));
+        for status in [CoverageStatus::Complete, CoverageStatus::Partial, CoverageStatus::Unknown] {
+            parent.coverage.status = status;
+            parent.id = parent.compute_id().unwrap();
+            e.session().record(parent.clone()).unwrap();
+            let coverage = serde_json::to_value(&parent.coverage).unwrap();
+            let limitations = serde_json::to_value(&parent.limitations).unwrap();
+            for source in [json!({"kind": "saved", "evidence_id": parent.id}), json!({"kind": "inline", "evidence": parent})] {
+                for offset in [0, total - 1, total] {
+                    let page =
+                        call(&e, "core_evidence_browse", json!({"source": source, "show": {"kind": "rows", "list": "symbols", "offset": offset, "limit": 2}}));
+                    assert_eq!(page["limitations"], limitations);
+                    assert_eq!(page["result"]["source_coverage"], coverage);
+                    let shown = page["result"]["shown"]["items"].as_array().unwrap().len();
+                    let at_end = offset + shown == total;
+                    assert_eq!(page["result"]["coverage"]["at_end"], at_end);
+                    assert_eq!(page["coverage"]["status"], if at_end { "complete" } else { "partial" });
+                    assert_eq!(page["result"]["coverage"]["next_offset"].is_null(), at_end);
+                    assert_eq!(page["result"]["coverage"]["total"], total);
+                }
+                let part = call(&e, "core_evidence_browse", json!({"source": source, "show": {"kind": "part", "name": "mitigations"}}));
+                assert_eq!(part["limitations"], limitations);
+                assert_eq!(part["result"]["source_coverage"], coverage);
+                assert_eq!(part["coverage"]["status"], "complete");
+            }
+        }
     }
 
     #[test]

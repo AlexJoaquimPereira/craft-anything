@@ -71,6 +71,14 @@ fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) ->
     false
 }
 
+/// Wait until no background job is running, then draw a frame. What a job brings in (a project's
+/// facts, its pinned builds) moves the page, and a click aims at where a control was in the frame
+/// before: clicked while one is still running, it can land where the button no longer is.
+fn settle(h: &mut Harness<'static, CraftApp>) {
+    assert!(wait(h, |app| !app.busy() && app.jobs.running().next().is_none()), "the background jobs finished");
+    h.run_steps(1);
+}
+
 /// Wait for the conversation read that opening or starting a project dispatches.
 fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
     wait(h, |app| app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::User(user) if user.text() == text)))
@@ -109,6 +117,51 @@ fn first_run_walks_through_four_screens() {
     h.get_by_label("Just look inside");
 }
 
+/// R5.3: the builds' limits are asked right after Who builds, by keyboard too, are shown as
+/// chosen when the step is visited again, and become the Settings defaults the app saves.
+#[test]
+fn first_run_limits_step_sets_the_settings_defaults() {
+    use egui::accesskit::Role;
+    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, false)));
+    h.run_steps(3);
+    h.get_by_label("I'm new to this").click();
+    h.run_steps(3);
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Limits);
+    let before = h.state().settings.build.clone();
+    assert!(before.spending_limit_usd.is_some(), "the demo's builder is billed to an API key, and new projects start with a limit");
+
+    // Typed into the field, as a keyboard user does (Up and Down move egui's focus instead).
+    h.get_by_role_and_label(Role::SpinButton, "Command time limit").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("45".into()));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::CheckBox, "Stop at a limit").click();
+    h.run_steps(2);
+    let chosen = h.state().settings.build.command_limit_minutes;
+    assert!(chosen < before.command_limit_minutes, "the command limit was lowered by keyboard");
+
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Purpose);
+    h.get_by_label("Back").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Limits);
+    h.get_by_label("No limit");
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    h.get_by_label("Let's go").click();
+    assert!(wait(&mut h, |a| a
+        .engine
+        .try_session()
+        .is_some_and(|s| s.settings.first_run_done && s.settings.build.command_limit_minutes == chosen && s.settings.build.spending_limit_usd.is_none())));
+}
+
 /// A model server on another computer can be added from the first run's AI step, without
 /// leaving for Settings.
 #[test]
@@ -136,6 +189,7 @@ fn found(name: &str, kind: BackendKind, needs_key: bool) -> craft_anything_ai::D
         suggestion: BackendConfig { name: name.into(), kind, model: "fixture".into(), base_url: None, ssh_host: None, enabled: true },
         reason: "Controlled discovery result".into(),
         needs_key,
+        reason_parts: None,
     }
 }
 
@@ -454,6 +508,7 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
             state: GhidraState::Ready,
             install: Some(GhidraInstall { launcher: found, source: GhidraSource::UserFolder, version_hint: None }),
             java: GhidraJava::Missing,
+            missing_decompiler: None,
         });
         a
     });
@@ -481,6 +536,66 @@ fn jdk(at: &std::path::Path, version: &str) -> std::path::PathBuf {
     std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"").unwrap();
     std::fs::write(at.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
     at.to_path_buf()
+}
+
+/// #2890: Ghidra's public macOS downloads have no decompiler program, so a finished setup doesn't
+/// say Ghidra is ready: the message, the dialog and Settings say what is left, until it is built.
+#[test]
+fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
+    use craft_anything_ui_egui::state::{Modal, SettingsTab};
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let root = store.join("ghidra").join("ghidra_12.2_PUBLIC");
+    let new = ghidra_folder(&root);
+    let programs = root.join("Ghidra/Features/Decompiler/os");
+    std::fs::create_dir_all(programs.join("another_system")).unwrap();
+    let java = jdk(&d.path().join("jdk-25"), "25.0.1");
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.java_home = Some(java);
+        a
+    });
+    h.run_steps(2);
+    h.state_mut().ghidra_got(new);
+    let missing = h.state_mut().ghidra_status_cached().and_then(|st| st.missing_decompiler.clone()).unwrap();
+    let toasts = std::mem::take(&mut h.state_mut().state.toasts);
+    assert!(toasts.iter().any(|(said, _)| said.contains(&missing.command)), "{toasts:?}");
+    assert!(!toasts.iter().any(|(said, _)| said.contains("Ghidra is ready")), "{toasts:?}");
+
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(3);
+    assert!(h.query_by_label("Ghidra is ready").is_none());
+    h.get_by_label_contains(&missing.command);
+    let folder = missing.folder.display().to_string();
+    h.get_by_label_contains(&folder);
+    h.get_by_label("Copy the command").click();
+    h.step();
+    let whole = |t: &str| t.contains(&missing.command) && t.contains(&folder);
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if whole(t)));
+    assert!(copied, "a keyboard gets the command too");
+
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = SettingsTab::Engines;
+    h.run_steps(3);
+    assert!(h.query_by_label("Installed").is_none());
+    h.get_by_label_contains(&missing.command);
+
+    let (system, exe) = match std::env::consts::OS {
+        "macos" => ("mac_arm_64", "decompile"),
+        "windows" => ("win_x86_64", "decompile.exe"),
+        _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+        _ => ("linux_x86_64", "decompile"),
+    };
+    std::fs::create_dir_all(programs.join(system)).unwrap();
+    std::fs::write(programs.join(system).join(exe), b"").unwrap();
+    h.get_by_label("Check again").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(&missing.command).is_none());
+    h.get_by_label("Installed");
 }
 
 /// Confirming an upgrade makes the release just set up the one Deep mode uses: a Settings folder
@@ -814,6 +929,96 @@ fn a_game_project_shows_its_asset_spending_and_can_raise_the_budget() {
     assert_eq!(Workspace::open(&root).unwrap().manifest.asset_budget_usd, 10.0);
     h.run_steps(2);
     h.get_by_label("1 · $0.51 of $10.00");
+}
+
+/// #399, #2429: the project page shows both build limits and changes each through its tool, so
+/// what the app does is what a headless caller can do.
+#[test]
+fn a_project_page_changes_its_build_limits_through_their_tools() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    // Tall enough that the limits, under the project's actions, are in view with their lists.
+    let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.open_workspace(ws);
+        a
+    });
+    h.run_steps(2);
+    let saved = |root: &std::path::Path| Workspace::open(root).unwrap().manifest;
+    h.get_by_role_and_label(Role::ComboBox, "Spending limit").click();
+    h.run_steps(2);
+    h.get_by_label("$25.00").click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.build_budget() == Some(25.0))));
+    assert_eq!(saved(&root).build_budget(), Some(25.0));
+    h.get_by_role_and_label(Role::ComboBox, "Command time limit").click();
+    h.run_steps(2);
+    h.get_by_label("30 min").click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.command_limit_minutes.is_some())));
+    assert_eq!(saved(&root).command_limit_minutes, Some(30));
+}
+
+/// R5.3: a remote builder whose agent can be asked says the limit holds it; one that can't be
+/// asked keeps the old warning. The answer itself is read at the next build.
+#[test]
+fn a_project_page_says_which_remote_builders_the_limit_can_hold() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    for (name, model) in [("Claude Code", "claude-code"), ("Codex", "codex")] {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        ws.set_person(|m| m.builder = Some(name.into())).unwrap();
+        let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            a.backends = vec![BackendConfig {
+                name: name.into(),
+                kind: BackendKind::AgentCli,
+                model: model.into(),
+                base_url: None,
+                ssh_host: Some("box".into()),
+                enabled: true,
+            }];
+            a.open_workspace(ws);
+            a
+        });
+        h.run_steps(2);
+        let note = format!(
+            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+        );
+        assert!(h.query_by_label(&note).is_some(), "a remote {name} build is checked at the start");
+    }
+}
+
+/// R5.3: a remote builder whose adapter cannot read billing keeps the old warning, so the page
+/// never promises a limit it cannot hold.
+#[test]
+fn a_project_page_keeps_the_warning_for_a_remote_builder_that_cannot_be_asked() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.builder = Some("Gemini CLI".into())).unwrap();
+    let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends = vec![BackendConfig {
+            name: "Gemini CLI".into(),
+            kind: BackendKind::AgentCli,
+            model: "gemini-cli".into(),
+            base_url: None,
+            ssh_host: Some("box".into()),
+            enabled: true,
+        }];
+        a.open_workspace(ws);
+        a
+    });
+    h.run_steps(2);
+    assert!(
+        h.query_by_label(
+            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+        )
+        .is_some(),
+        "an adapter with no remote billing check keeps the warning"
+    );
 }
 
 #[test]
@@ -1310,8 +1515,8 @@ fn the_approvals_link_is_clear_of_send() {
         let gap = (send.left() - approvals.right()).max(approvals.left() - send.right());
         assert!(gap >= 48.0, "Approvals is {gap} pt from Send, {case}");
         // The whole composer fits its own viewport, so its bottom row isn't clipped.
-        let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
-        let content = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::new("project-composer-content"))).expect("the composer content height was recorded");
+        let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the composer viewport was recorded");
+        let content = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("project-composer-content"))).expect("the composer content height was recorded");
         assert!(content <= clip.height() + 0.5, "composer content {content} is clipped by {clip:?}, {case}");
         assert!(clip.contains_rect(approvals), "Approvals {approvals:?} is outside the composer viewport {clip:?}, {case}");
         // The prompt box and the row under it hold still over several frames.
@@ -1329,7 +1534,7 @@ fn the_approvals_link_is_clear_of_send() {
             h.get_by_label("Approvals").click();
         }
         h.run_steps(2);
-        assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::new("project-approvals")), "the menu opened, {case}");
+        assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::unique("project-approvals")), "the menu opened, {case}");
     }
 }
 
@@ -1352,8 +1557,8 @@ fn the_project_row_under_the_prompt_box_stays_reachable_at_200_percent() {
         h.run_steps(6);
         let viewport = h.ctx.content_rect();
         let case = format!("{lines} line(s) at 760 x 520 and 200%");
-        let feed = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::new("project-feed-height"))).expect("the feed viewport was recorded");
-        let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
+        let feed = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("project-feed-height"))).expect("the feed viewport was recorded");
+        let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the composer viewport was recorded");
         assert!(feed >= 60.0, "the feed viewport is only {feed} points tall, {case}");
         for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
             let rect = h.get_by_label(label).rect();
@@ -1367,7 +1572,7 @@ fn the_project_row_under_the_prompt_box_stays_reachable_at_200_percent() {
         }
         h.get_by_label("Approvals").click();
         h.run_steps(2);
-        assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::new("project-approvals")), "the menu opened, {case}");
+        assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::unique("project-approvals")), "the menu opened, {case}");
     }
 }
 
@@ -1407,7 +1612,7 @@ fn approvals_are_chosen_from_the_prompt_box_and_its_menu() {
     // The menu under the box: one row per kind, and a click saves it.
     h.get_by_label("Approvals").click();
     h.run_steps(2);
-    assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::new("project-approvals")), "the menu opened");
+    assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::unique("project-approvals")), "the menu opened");
     h.get_by_label("Reading the web");
     h.get_by_label("Pushing and publishing");
     let refuse = h.get_all_by_label("Refuse").count();
@@ -1519,6 +1724,30 @@ fn a_question_the_builder_cannot_answer_is_refused_before_it_is_sent() {
     assert!(h.state().state.toasts.iter().any(|(t, err)| *err && t.starts_with("Codex can't be kept to only reading")), "{:?}", h.state().state.toasts);
     assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
     assert!(h.state().asked.get(&root).is_none_or(Vec::is_empty), "nothing was asked");
+
+    // #3102: with an AI for chat that can answer (a local server, no key), that one is asked.
+    let local = BackendConfig {
+        name: "Local".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "test".into(),
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.state_mut().backends.push(local);
+    h.state_mut().state.backend = Some("Local".into());
+    // Not while its key is missing: the question stays in the box.
+    h.state_mut().missing_key.insert("Local".into());
+    h.run_steps(1);
+    h.get_by_label("Send (Enter)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
+    h.state_mut().missing_key.clear();
+    h.run_steps(1);
+    h.get_by_label("Send (Enter)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.project_input, "", "it was sent");
+    assert_eq!(h.state().asked.get(&root).map(Vec::len), Some(1));
 }
 
 #[test]
@@ -1814,6 +2043,7 @@ fn mode_switch_and_deep_toggle() {
     assert!(wait(&mut h, |a| a.engine.try_session().is_some_and(|s| s.settings.mode == Mode::Experienced)));
     h.state_mut().set_deep(true);
     assert!(wait(&mut h, |a| a.engine.try_session().is_some_and(|s| s.settings.deep_mode && !s.clean_room())));
+    h.run_steps(2);
     // No Ghidra in the store: Deep mode offers it first. (Hover first, as a mouse does: the
     // dialog's button only takes a click once the pointer has been over it for a frame.)
     h.get_by_label("Not now").hover();
@@ -2085,6 +2315,7 @@ fn clean_room_asks_for_deep_mode_instead_of_opening_a_file() {
     h.run_steps(2);
     h.state_mut().open_path(std::path::PathBuf::from("/samples/tool.exe"));
     assert!(wait(&mut h, |a| a.state.modal == Some(Modal::DeepMode)), "Clean room never opens the original");
+    h.run_steps(2);
     assert!(!h.state().state.toasts.iter().any(|(_, err)| *err), "no error, a question");
     h.get_by_label("Looking inside needs Deep mode");
     // Hover first, as a mouse does: a dialog's button takes a click once the pointer was over it.
@@ -2323,6 +2554,7 @@ fn the_command_palette_stays_where_it_was_scrolled() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, -300.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     h.run_steps(20);
@@ -3160,6 +3392,9 @@ fn settings_controls_change_builds_art_and_studying() {
     h.run_steps(2);
     assert_eq!(h.state().settings.build.picture_good_enough, Some(80.0));
     h.get_by_label("Budget for a new project");
+    h.get_by_label(
+        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.",
+    );
     h.get_by_label("Plugins").click();
     h.run_steps(2);
     h.get_by_label("No plugins yet.");
@@ -3288,7 +3523,7 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
         demo::fill_project(&mut a);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("2 of 3 requirements met");
     h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
@@ -3630,7 +3865,7 @@ fn a_tall_plan_leaves_the_project_controls_in_sight_in_the_smallest_window() {
         app
     });
     h.run_steps(8);
-    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
+    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("project-composer-clip"))).expect("the composer viewport was recorded");
     for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
         let rect = h.get_by_label(label).rect();
         assert!(clip.contains_rect(rect), "{label} at {rect:?} is scrolled out of the composer {clip:?}");
@@ -3801,6 +4036,45 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
     // The project's row and the title bar's session total.
     h.get_by_label("about $3.21");
     h.get_by_label("about $3.21 (estimate)");
+}
+
+/// #941: the plan's usage limits the builder reported show beside time, tokens and cost, and an
+/// agent that reported none is said to.
+#[test]
+fn a_projects_plan_limits_show_beside_its_usage_or_say_they_were_not_reported() {
+    use craft_anything_engine::workspace::{LimitStatus, LimitWindow, PlanUsage, ProjectUsage};
+    for reported in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let windows = [LimitWindow { window: "five_hour".into(), status: LimitStatus::Warning, used: Some(0.82), resets_at: Some(4_102_444_800) }];
+        let windows: &[LimitWindow] = if reported { &windows } else { &[] };
+        ProjectUsage::update(&root, |u| {
+            u.work_ms = 725_000;
+            u.add_turn(1_000, 100, Some(0.5), true);
+            u.plan = Some(PlanUsage::record(None, "Claude Code", windows, 4_000_000_000));
+        })
+        .unwrap();
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.root = root.clone();
+            }
+            a
+        });
+        h.run_steps(3);
+        h.get_by_label("Time spent");
+        if reported {
+            h.get_by_label("5-hour limit");
+            h.get_by_label_contains("82% used, resets in");
+            // Said under the rows and on each row's hover, which egui also gives the row as its
+            // accessible name, so it is found more than once.
+            assert!(h.query_all_by_label_contains("Reported by Claude Code").next().is_some(), "says who reported the limits and when");
+        } else {
+            assert!(h.query_by_label("5-hour limit").is_none());
+            h.get_by_label("Claude Code hasn't reported its plan's usage limits, so they can't be shown.");
+        }
+    }
 }
 
 #[test]
@@ -3974,9 +4248,32 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     h.run_steps(2);
     // Between actions it says what it did last.
     assert!(h.query_all_by_label_contains("Last: Reading src/main.rs").count() >= 1);
+    let card = craft_anything_engine::inbox::Request {
+        id: "1".into(),
+        kind: craft_anything_engine::inbox::RequestKind::Approval,
+        title: "Run `cargo test --quiet`".into(),
+        detail: String::new(),
+        choices: Vec::new(),
+        allow_text: false,
+        action: Some("Bash".into()),
+        created_ms: 0,
+    };
+    let ask = craft_anything_ui_egui::state::FeedItem::Ask { request: card, answer: None, submission: None };
+    // A request that comes before its action is recorded: the card's title says what waits.
+    h.state_mut().state.feed.push(ask.clone());
+    h.run_steps(2);
+    assert!(h.query_all_by_label_contains("Waiting for your answer: Run `cargo test --quiet`").count() >= 1);
+    h.state_mut().state.feed.pop();
     assert!(runs.send(&ws.root, tool("b", "Bash", serde_json::json!({"command": "cargo test --quiet"}))));
     h.run_steps(2);
     assert!(h.query_all_by_label_contains("Now: Running cargo test --quiet").count() >= 1);
+    // While its approval card waits, the command hasn't started: it says so, not "Now: Running".
+    h.state_mut().state.feed.push(ask);
+    h.run_steps(2);
+    assert!(h.query_all_by_label_contains("Waiting for your answer: Running cargo test --quiet").count() >= 1);
+    assert_eq!(h.query_all_by_label_contains("Now: Running cargo test --quiet").count(), 0, "a held-back action isn't shown as running");
+    h.state_mut().state.feed.pop();
+    h.run_steps(2);
     // Folded until it's wanted, then the lines and the log.
     assert!(h.query_by_label("Open log").is_none());
     h.get_by_label("More detail").click();
@@ -4045,7 +4342,7 @@ fn the_build_details_box_keeps_its_height_wraps_and_opens_in_its_own_window() {
     // From its title to the grip under it: ten lines and the card's edges.
     let tall = h.get_by_label("Drag to change the height").rect().top() - h.get_by_label("More detail").rect().bottom();
     assert!(tall >= 10.0 * LINE, "the box is {tall} points tall at the bottom of a long feed");
-    let id = egui::Id::new(("run_details", &ws.root));
+    let id = egui::Id::unique(("run_details", &ws.root));
     assert_eq!(Look::of(&h.ctx, id), Look::default());
 
     // One line, not cut off: the box scrolls sideways.
@@ -4200,6 +4497,63 @@ fn the_builders_open_questions_show_beside_the_project() {
     h.get_by_label("Open questions");
     h.get_by_label("May the original's logo and text be reused, or must they be placeholders?");
     h.get_by_label("Answer any of them in a message below.");
+}
+
+/// Past the first five, the rest of the open questions unfold in place and fold back, by keyboard
+/// or click; the disclosure says whether it is open; a long question wraps inside the panel (#3104).
+#[test]
+fn the_open_questions_past_the_first_five_unfold_in_place() {
+    use egui_kittest::kittest::NodeT;
+    let long = format!("Should the {} be kept as it is?", ["sign-in page's wording and the footer's links"; 6].join(", and the "));
+    let questions: Vec<String> = (1..=6).map(|i| format!("Open question number {i}?")).chain([long.clone()]).collect();
+    let size = egui::vec2(1920.0, 1152.0);
+    let mut h = harness_sized(size, move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.facts.open_questions = questions;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Open question number 5?");
+    assert!(h.query_by_label("Open question number 6?").is_none(), "the sixth waits behind the disclosure");
+    let more = h.get_by_label("Show 2 more");
+    assert_eq!(more.accesskit_node().role(), egui::accesskit::Role::DisclosureTriangle);
+    assert_eq!(more.accesskit_node().data().is_expanded(), Some(false), "it says it is folded");
+    more.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label(&long);
+    let fewer = h.get_by_label("Show fewer");
+    assert_eq!(fewer.accesskit_node().data().is_expanded(), Some(true), "it says it is open");
+    // The long question wraps inside the panel rather than widening it (docs/pitfalls.md, #2943).
+    let shapes = &h.output().shapes;
+    let side = shapes
+        .iter()
+        .find_map(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Progress").then_some(s.clip_rect.min.x))
+        .expect("the side panel is shown beside the feed");
+    let wrapped = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && t.galley.rows.len() > 1));
+    assert!(wrapped, "the long question wraps");
+    for s in shapes.iter().filter(|s| s.clip_rect.min.x >= side) {
+        let right = s.shape.visual_bounding_rect().max.x;
+        assert!(right <= size.x + 0.5, "the side panel draws to x = {right}");
+    }
+    h.get_by_label("Show fewer").click();
+    h.run_steps(10);
+    assert!(h.query_by_label("Open question number 6?").is_none(), "folded again");
+    // Unfolded, they stay unfolded when the window narrows and the details move above the feed.
+    h.get_by_label("Show 2 more").click();
+    h.run_steps(10);
+    h.set_size(egui::vec2(760.0, 820.0));
+    // Sizes measured on one frame are used on the next.
+    h.run_steps(5);
+    h.get_by_label("Project details").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label("Show fewer");
 }
 
 #[test]
@@ -4631,6 +4985,7 @@ fn a_tall_start_dialog_scrolls_at_1366_by_768() {
                     },
                     reason: String::new(),
                     needs_key: false,
+                    reason_parts: None,
                 })
                 .collect(),
         );
@@ -4641,12 +4996,12 @@ fn a_tall_start_dialog_scrolls_at_1366_by_768() {
     h.get_by_label("Build with Agent 9").scroll_to_me();
     h.run_steps(3);
     // The dialog's own viewport, not the window: an agent clipped by the scroll area must fail.
-    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("craft-modal-clip"))).expect("the dialog viewport was recorded");
     let agent = h.get_by_label("Build with Agent 9").rect();
     assert!(viewport.contains_rect(agent), "the last agent at {agent:?} is outside the dialog viewport {viewport:?}");
     h.get_by_label("Cancel").scroll_to_me();
     h.run_steps(3);
-    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    let viewport = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("craft-modal-clip"))).expect("the dialog viewport was recorded");
     let cancel = h.get_by_label("Cancel").rect();
     assert!(viewport.contains_rect(cancel), "Cancel at {cancel:?} is outside the dialog viewport {viewport:?}");
     h.get_by_label("Cancel").click();
@@ -4672,7 +5027,7 @@ fn an_engine_dialog_uses_the_room_that_arrives_with_its_inventory() {
     h.run_steps(4);
     h.get_by_label("Get Unreal Engine");
     assert_eq!(h.state().state.modal, Some(Modal::Engine(Builder::Unreal)), "the same dialog grew");
-    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("craft-modal-clip"))).expect("the dialog viewport was recorded");
+    let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("craft-modal-clip"))).expect("the dialog viewport was recorded");
     assert!(clip.height() >= 300.0, "the grown dialog's viewport is only {} points tall", clip.height());
     let close = h.query_all_by_label("Close").max_by(|a, b| a.rect().bottom().total_cmp(&b.rect().bottom())).expect("a Close button");
     close.scroll_to_me();
@@ -4720,6 +5075,7 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
         },
         reason: "From ~/.ssh/config".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![remote("Claude Code on box")]);
     h.run_steps(2);
@@ -4797,6 +5153,7 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
         },
         reason: "Fixture".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![provider]);
     assert!(names_the_agent_only(show(&mut h, None, &[&agent])));
@@ -4808,6 +5165,50 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
     h.state_mut().state.first_run = FirstRunStep::Brain;
     assert!(names_the_agent_only(show(&mut h, None, &[&server, &agent])));
     assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
+}
+
+/// #140: in Settings → AI, the providers' tab says why LM Studio isn't listed when it is installed
+/// with its server off, also while another model server is listed, and, while no model server is
+/// listed, that one is found only while it runs.
+#[test]
+fn settings_say_why_no_model_server_is_listed() {
+    use craft_anything_ai::Detected;
+    use craft_anything_ai::detect::DetectHint;
+    use craft_anything_ui_egui::detect_tabs::DetectTab;
+    const HINT: &str = "LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.";
+    const ONLY_WHILE_RUNNING: &str = "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.";
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    h.state_mut().state.detect_tab = Some(DetectTab::Providers);
+    h.run_steps(3);
+    // Opening Settings may look on this computer; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    let found = |kind: BackendKind, base_url: Option<&str>| Detected {
+        suggestion: BackendConfig { name: "Fixture".into(), kind, model: "m".into(), base_url: base_url.map(Into::into), ssh_host: None, enabled: true },
+        reason: "Fixture".into(),
+        needs_key: true,
+        reason_parts: None,
+    };
+    h.state_mut().detected = Some(vec![found(BackendKind::Gemini, None)]);
+    h.state_mut().detect_hints = vec![DetectHint::LmStudioServerOff];
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    h.get_by_label(ONLY_WHILE_RUNNING);
+    // Another model server listed (Ollama): the hint about LM Studio stays, the general line goes.
+    h.state_mut().detected = Some(vec![found(BackendKind::OpenaiCompatible, Some("http://127.0.0.1:11434/v1"))]);
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    assert!(h.query_by_label(ONLY_WHILE_RUNNING).is_none());
+    // A scan without the hint: it's gone.
+    h.state_mut().detect_hints.clear();
+    h.run_steps(3);
+    assert!(h.query_by_label(HINT).is_none());
 }
 
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
@@ -4832,6 +5233,7 @@ fn ai_discovery_controls_have_even_spacing() {
                             },
                             reason: "Controlled discovery result".into(),
                             needs_key: false,
+                            reason_parts: None,
                         })
                     })
                     .collect(),
@@ -4889,6 +5291,7 @@ fn a_found_ais_long_reason_wraps_beside_its_add_button() {
         },
         reason: reason.into(),
         needs_key: false,
+        reason_parts: None,
     };
     let mut h = harness_sized(egui::vec2(900.0, 1000.0), move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -5189,6 +5592,7 @@ fn opening_the_workbench_from_a_project_opens_its_own_target() {
     h.state_mut().open_workspace(ws);
     h.run_steps(3);
     assert_eq!(h.state().state.screen, Screen::Project);
+    settle(&mut h);
     h.get_by_label("Open in the workbench").click();
     assert!(
         wait(&mut h, |a| a.state.screen == Screen::Workbench && a.view.active_target().is_some_and(|t| t.path == path)),
@@ -5227,7 +5631,7 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
         a.open_workspace(ws);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("Rename").click();
     h.run_steps(2);
     assert_eq!(h.state().state.modal, Some(Modal::Rename(root.clone())));
@@ -5238,9 +5642,11 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
 
     assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.name == "Snake II")), "renamed through project_rename");
 
+    settle(&mut h);
     h.get_by_label("Duplicate").click();
     assert!(wait(&mut h, |a| a.projects.iter().any(|w| w.manifest.name == "Snake II copy")), "the copy is listed");
 
+    settle(&mut h);
     h.get_by_label("Delete the project").click();
     h.run_steps(2);
     h.get_by_label("Delete Snake II?");
@@ -5715,6 +6121,7 @@ fn a_key_card_picks_a_model() {
         },
         reason: "Paste your key".into(),
         needs_key: true,
+        reason_parts: None,
     };
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -6103,4 +6510,95 @@ fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
         h.state().state.chat.iter().any(|i| matches!(i, ChatItem::User(t) if t.starts_with("What calls this?") && t.contains("Attached:"))),
         "the message shows its attachment"
     );
+}
+
+/// More records of one kind than a page holds are all reached, by keyboard or a screen reader's
+/// press, and stay reached while a study saves more; with fewer records the newest are shown again.
+#[test]
+fn older_saved_findings_are_reached_a_page_at_a_time() {
+    use craft_anything_engine::evidence::{Environment, EvidenceBuilder, Subject};
+    use craft_anything_engine::tools::evidence_groups::Group;
+    use craft_anything_ui_egui::state::Fill;
+    const OPERATION: &str = "native_library_calls_list";
+    fn record(engine: &craft_anything_engine::Engine, n: usize) {
+        let e = EvidenceBuilder::new(OPERATION, Subject::default(), Environment::builtin(false))
+            .summary(format!("Calls {n}"))
+            .result(serde_json::json!({ "n": n }));
+        engine.session().record(e.build().unwrap()).unwrap();
+    }
+    let mut h = harness(|| {
+        let engine = demo::engine(Mode::Experienced, true);
+        for n in 0..1_001 {
+            record(&engine, n);
+        }
+        let mut a = demo::app(engine);
+        a.state.rail = RailKind::Saved;
+        a.state.saved_group = Group::Imports;
+        a
+    });
+    let page_at = |h: &mut Harness<'static, CraftApp>, offset: u64, total: u64| {
+        let there = |a: &CraftApp| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == offset && v["total"] == total);
+        assert!(wait(h, there), "the page {offset} records in, of {total}");
+        h.run_steps(2);
+    };
+    let ids = |h: &Harness<'static, CraftApp>| -> Vec<String> {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("the list isn't read") };
+        v["records"].as_array().unwrap().iter().map(|r| r["evidence_id"].as_str().unwrap().to_string()).collect()
+    };
+    let press = |h: &mut Harness<'static, CraftApp>, link: &str| {
+        h.get_by_label(link).scroll_to_me();
+        h.get_by_label(link).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+    };
+    page_at(&mut h, 0, 1_001);
+    let mut reached = ids(&h);
+    press(&mut h, "… 501 older");
+    page_at(&mut h, 500, 1_001);
+    assert!(h.get_by_label("… 500 newer").is_focused(), "the keyboard is on the page it turned to");
+    let top = h.get_by_label("… 500 newer").rect();
+    reached.extend(ids(&h));
+    // A screen reader presses a link while the keyboard is somewhere else.
+    h.get_by_label("… 1 older").scroll_to_me();
+    h.get_by_label("Reload").focus();
+    h.run_steps(2);
+    h.get_by_label("… 1 older").click_accesskit();
+    page_at(&mut h, 1_000, 1_001);
+    assert!(h.get_by_label("… 1000 newer").is_focused(), "and so is a screen reader");
+    reached.extend(ids(&h));
+    assert!(h.query_by_label_contains(" older").is_none(), "nothing is older than the last page");
+    let saved: Vec<String> = h.state().engine.session().ledger().filter(|e| e.operation == OPERATION).map(|e| e.id.clone()).collect();
+    assert_eq!(reached, saved, "every record once, newest first");
+
+    // A study saves one more: the page in front of the person stays.
+    record(&h.state().engine, 1_001);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 1_000, 1_002);
+    press(&mut h, "… 1000 newer");
+    page_at(&mut h, 500, 1_002);
+    let newer = h.get_by_label("… 500 newer");
+    assert!(newer.is_focused() && newer.rect() == top, "back on a page left at its end, its start is in view");
+    newer.click();
+    page_at(&mut h, 0, 1_002);
+    h.get_by_label("… 502 older").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("… 502 older").click();
+    page_at(&mut h, 500, 1_002);
+    assert_eq!(h.get_by_label("… 500 newer").rect(), top, "with the mouse too");
+
+    // Reload, pressed before the older page has come, asks for that page again.
+    let engine = h.state().engine.clone();
+    let busy = engine.session();
+    h.state_mut().load_saved(1_000);
+    h.run_steps(2);
+    h.get_by_label("Reload").click();
+    h.run_steps(2);
+    drop(busy);
+    page_at(&mut h, 1_000, 1_002);
+
+    engine.session().clear_ledger();
+    record(&engine, 0);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 0, 1);
+    assert_eq!(ids(&h).len(), 1);
 }

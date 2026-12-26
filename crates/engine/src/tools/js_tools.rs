@@ -1,15 +1,16 @@
 //! JavaScript applications: static analysis of Electron apps (ASAR or unpacked), web bundles and
 //! Node packages into an application graph, and reconciling that graph with runtime captures.
 
-use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, walk_dir};
+use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, abs_path, env, is_path_input, read_capped, resolve_evidence_input, unread_files_note, walk_dir};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_analysis::js_app::{AppFile, AppGraph, AppInput, AppOptions, analyze_application, is_script};
+use craft_anything_analysis::js_app::{AppFile, AppGraph, AppInput, AppOptions, analyze_application, in_node_modules, is_script};
 use craft_anything_analysis::js_trace::{RuntimeScript, reconcile, runtime_scripts_from};
 use craft_anything_evidence::{Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
 use craft_anything_formats::{asar, zip};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -20,7 +21,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Static analysis of an Electron app (app.asar or unpacked folder), a web bundle folder, a ZIP or a single script into an application graph: package and entry points (main, preload, renderer), BrowserWindow webPreferences, the IPC channel map (ipcMain.handle/on ↔ ipcRenderer.invoke/send, contextBridge members), module imports, bundler and chunk splitting (webpack, esbuild, browserify; Vite/Rollup detected), routes, HTTP endpoints, storage, platform effects, native modules, vendors and source maps. Built-in parser; nothing is executed.",
             beginner: "Look inside a desktop app built with web technology (Electron) or a website's code, and map how its pieces talk to each other.",
             toolset: Toolset::Javascript,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<AnalyzeParams>,
             run: js_app_map,
@@ -39,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputFormat {
     /// Detect from the path: folder, ASAR, ZIP or single file.
@@ -51,7 +52,7 @@ pub enum InputFormat {
     File,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum IntegrityPolicy {
     /// Stop when an ASAR integrity hash does not match its file.
@@ -61,7 +62,7 @@ pub enum IntegrityPolicy {
     Continue,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeParams {
     /// Absolute path of an app.asar, an unpacked Electron app or web bundle folder, a ZIP, or one .js/.html file.
@@ -134,12 +135,13 @@ impl AnalyzeParams {
 /// Which files we read bytes for (everything else is listed only).
 fn wanted(path: &str, include_node_modules: bool) -> bool {
     let l = path.to_ascii_lowercase();
-    if l.contains("node_modules/") {
+    if in_node_modules(&l) {
         if include_node_modules {
-            return is_script(&l) || l.ends_with("package.json");
+            return is_script(&l) || l.ends_with("package.json") || l.ends_with(".map");
         }
         // node_modules/<pkg>/package.json or node_modules/@scope/<pkg>/package.json only.
-        let after = l.rsplit("node_modules/").next().unwrap_or("");
+        let after = l.rsplit("/node_modules/").next().unwrap_or("");
+        let after = after.strip_prefix("node_modules/").unwrap_or(after);
         let depth = after.matches('/').count();
         return l.ends_with("/package.json") && (depth == 1 || (after.starts_with('@') && depth == 2));
     }
@@ -167,6 +169,17 @@ impl Budget {
     }
 }
 
+/// Read a file an ASAR keeps beside itself, or say why it can't be. Its size there is only the
+/// archive's word for it.
+fn read_unpacked(root: &std::path::Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    let file = super::artifact_tools::safe_components(name)?.iter().fold(root.to_path_buf(), |dir, part| dir.join(part));
+    match std::fs::symlink_metadata(&file) {
+        Ok(m) if !m.is_file() => Err("not a regular file".into()),
+        Ok(_) => read_capped(&file, max).map_err(|e| e.message),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Read an input into files for the analyser. Returns the input, its subject, integrity problems
 /// and the folders that couldn't be listed as (path, reason), plus whether a listing was cut short.
 #[allow(clippy::type_complexity)]
@@ -178,6 +191,7 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
     let mut input = AppInput { label: label.clone(), ..Default::default() };
     let mut integrity = Vec::new();
     let mut unlisted = Vec::new();
+    let mut unread = Vec::new();
     let mut listing_truncated = false;
     let format = match p.format {
         InputFormat::Auto if meta.is_dir() => InputFormat::Directory,
@@ -193,13 +207,16 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
         }
         f => f,
     };
+    // The dependencies' code can use up what may be read, so the app's own files come first.
+    let later = |path: &str| p.include_node_modules && in_node_modules(path);
+    let mut linked = p.include_node_modules.then(LinkedPackages::default);
     let subject;
     match format {
         InputFormat::Directory => {
             input.format = "directory".into();
             let include = p.include_node_modules;
-            let skip = move |rel: &str| !include && rel.ends_with("node_modules") && rel.matches("node_modules").count() > 1;
-            let walked = walk_dir(
+            let skip = move |rel: &str| !include && rel.ends_with("/node_modules") && in_node_modules(rel);
+            let mut walked = walk_dir(
                 &path,
                 &WalkOptions { max_files: p.max_files.saturating_mul(4).max(1000), max_depth: 48, skip_dir: &skip, gitignore: false, include_hidden: false },
                 &ctx.cancel,
@@ -210,7 +227,7 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             listing_truncated |= walked.truncated;
             unlisted.extend(walked.unlisted.iter().cloned());
             // A packaged app folder: analyse its app.asar when there is no package.json of its own.
-            let has_pkg = walked.files.iter().any(|f| f.rel == "package.json" || (f.rel.ends_with("/package.json") && !f.rel.contains("node_modules/")));
+            let has_pkg = walked.files.iter().any(|f| f.rel == "package.json" || (f.rel.ends_with("/package.json") && !in_node_modules(&f.rel)));
             let asars: Vec<&super::artifact_tools::WalkedFile> = walked.files.iter().filter(|f| f.rel.ends_with("app.asar")).collect();
             if !has_pkg
                 && asars.len() == 1
@@ -224,7 +241,11 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                 unlisted.append(&mut gaps);
                 return Ok((inp, subj, integ, unlisted, listing_truncated || truncated));
             }
+            if let Some(linked) = &mut linked {
+                linked.add(&path, "", &walked);
+            }
             let mut listing_hash = Vec::new();
+            walked.files.sort_by_key(|f| later(&f.rel));
             for f in &walked.files {
                 ctx.cancel.check()?;
                 input.listing.push((f.rel.clone(), f.size));
@@ -232,7 +253,7 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                 if wanted(&f.rel, p.include_node_modules) && budget.admit(f.size) {
                     match std::fs::read(&f.abs) {
                         Ok(b) => input.files.push(AppFile { path: f.rel.clone(), bytes: b }),
-                        Err(e) => input.notes.push(format!("{}: {e}", f.rel)),
+                        Err(e) => unread.push((f.rel.clone(), e.to_string())),
                     }
                 }
             }
@@ -254,19 +275,25 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                 input.notes.push(format!("skipped ASAR entry with an unsafe name: {r}"));
             }
             let unpacked_root = PathBuf::from(format!("{}.unpacked", path.display()));
-            for e in a.entries.iter().filter(|e| e.kind == asar::AsarKind::File) {
+            let mut entries: Vec<_> = a.entries.iter().filter(|e| e.kind == asar::AsarKind::File).collect();
+            entries.sort_by_key(|e| later(&e.path));
+            for e in entries {
                 ctx.cancel.check()?;
                 input.listing.push((e.path.clone(), e.size));
                 if !wanted(&e.path, p.include_node_modules) || !budget.admit(e.size) {
                     continue;
                 }
                 if e.unpacked {
-                    if let Ok(comps) = super::artifact_tools::safe_components(&e.path) {
-                        let src = comps.iter().fold(unpacked_root.clone(), |acc, c| acc.join(c));
-                        if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_file())
-                            && let Ok(b) = std::fs::read(&src)
-                        {
+                    // The total counts the file as it is, not as long as the archive says.
+                    let others = budget.bytes.saturating_sub(e.size);
+                    match read_unpacked(&unpacked_root, &e.path, p.max_file_bytes.min(p.max_total_bytes.saturating_sub(others))) {
+                        Ok(b) => {
+                            budget.bytes = others.saturating_add(b.len() as u64);
                             input.files.push(AppFile { path: e.path.clone(), bytes: b });
+                        }
+                        Err(why) => {
+                            budget.bytes = others;
+                            unread.push((e.path.clone(), why));
                         }
                     }
                     continue;
@@ -295,7 +322,9 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             if z.truncated {
                 input.notes.push("the ZIP listing was cut short before every directory entry was read".into());
             }
-            for e in z.entries.iter().filter(|e| !e.is_dir) {
+            let mut entries: Vec<_> = z.entries.iter().filter(|e| !e.is_dir).collect();
+            entries.sort_by_key(|e| later(&e.name));
+            for e in entries {
                 ctx.cancel.check()?;
                 input.listing.push((e.name.clone(), e.uncompressed_size));
                 if super::artifact_tools::safe_components(&e.name).is_err() {
@@ -318,14 +347,16 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             subject = Subject { kind: "script".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.clone()) };
             input.listing.push((label.clone(), bytes.len() as u64));
             // A sibling source map is worth reading.
-            let map = path.with_file_name(format!("{label}.map"));
+            let map_name = format!("{label}.map");
+            let map = path.with_file_name(&map_name);
             if let Ok(m) = std::fs::symlink_metadata(&map)
                 && m.is_file()
-                && m.len() <= p.max_file_bytes
-                && let Ok(mb) = std::fs::read(&map)
             {
-                input.listing.push((format!("{label}.map"), mb.len() as u64));
-                input.files.push(AppFile { path: format!("{label}.map"), bytes: mb });
+                input.listing.push((map_name.clone(), m.len()));
+                match read_capped(&map, p.max_file_bytes) {
+                    Ok(mb) => input.files.push(AppFile { path: map_name, bytes: mb }),
+                    Err(e) => unread.push((map_name, e.message)),
+                }
             }
             input.files.push(AppFile { path: label, bytes });
         }
@@ -342,25 +373,56 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                 input.notes.push(format!("{base}: {WALK_CUT_NOTE}"));
             }
             unlisted.extend(walked.unlisted.iter().map(|(rel, e)| (format!("{base}/{rel}"), e.clone())));
+            if let Some(linked) = &mut linked {
+                linked.add(&ep, &format!("{base}/"), &walked);
+            }
             for f in &walked.files {
                 let rel = format!("{base}/{}", f.rel);
                 input.listing.push((rel.clone(), f.size));
-                if wanted(&rel, p.include_node_modules)
-                    && budget.admit(f.size)
-                    && let Ok(b) = std::fs::read(&f.abs)
-                {
-                    input.files.push(AppFile { path: rel, bytes: b });
+                if wanted(&rel, p.include_node_modules) && budget.admit(f.size) {
+                    match std::fs::read(&f.abs) {
+                        Ok(b) => input.files.push(AppFile { path: rel, bytes: b }),
+                        Err(e) => unread.push((rel, e.to_string())),
+                    }
                 }
             }
-        } else if let Ok(b) = read_capped(&ep, p.max_file_bytes) {
+        } else {
+            let b = read_capped(&ep, p.max_file_bytes)?;
             input.listing.push((base.clone(), b.len() as u64));
             input.files.push(AppFile { path: base, bytes: b });
         }
     }
+    input.notes.extend(unread_files_note(&unread));
     if budget.skipped > 0 {
         input.notes.push(format!("{} file(s) were listed but not read because of the size or count limits", budget.skipped));
     }
+    unlisted.extend(linked.iter().flat_map(LinkedPackages::unread));
     Ok((input, subject, integrity, unlisted, listing_truncated))
+}
+
+/// Packages that are only links, as pnpm and workspaces leave them. No link is followed, so their
+/// code is in the map only when one of the `listed` folders holds it.
+#[derive(Default)]
+struct LinkedPackages {
+    links: Vec<(String, PathBuf)>,
+    listed: HashSet<PathBuf>,
+}
+
+impl LinkedPackages {
+    /// Note what a walk of `root` met; `prefix` stands before its files' names in the map.
+    fn add(&mut self, root: &Path, prefix: &str, walked: &super::artifact_tools::Walked) {
+        let Ok(root) = root.canonicalize() else { return };
+        self.listed.extend(walked.dirs.iter().map(|d| root.join(d)));
+        let links = walked.links.iter().map(|l| (format!("{prefix}{l}"), root.join(l)));
+        self.links.extend(links.filter(|(name, _)| name.split('/').any(|part| part == "node_modules")));
+        self.listed.insert(root);
+    }
+
+    /// The packages whose code isn't in the map, as (path, reason).
+    fn unread(&self) -> impl Iterator<Item = (String, String)> {
+        let elsewhere = |link: &Path| link.canonicalize().is_ok_and(|to| to.is_dir() && !self.listed.contains(&to));
+        self.links.iter().filter(move |(_, link)| elsewhere(link)).map(|(name, _)| (name.clone(), "a link, which isn't followed".into()))
+    }
 }
 
 fn read_head(path: &Path) -> Result<Vec<u8>, ToolError> {
@@ -386,7 +448,7 @@ pub(crate) fn analyze_to_graph(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<Analy
         .with_remediation("Pass if_tampered=continue to analyse it anyway.")
         .with_details(json!({"paths": integrity.iter().take(50).collect::<Vec<_>>()})));
     }
-    let opts = AppOptions { max_nodes: p.max_nodes.clamp(16, 1_000_000), ..AppOptions::default() };
+    let opts = AppOptions { max_nodes: p.max_nodes.clamp(16, 1_000_000), include_node_modules: p.include_node_modules, ..AppOptions::default() };
     let cancel = ctx.cancel.clone();
     let check = move || cancel.is_cancelled();
     let graph = analyze_application(&input, &opts, &check).map_err(|_| ToolError::cancelled())?;
@@ -441,16 +503,12 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
     // A folder that couldn't be listed holds files never counted, so the count can't be complete (#294).
     let unlisted = lims.iter().any(|l| l.code == "unlisted_folders");
     let truncated = lims.iter().any(|l| l.code == "truncated");
-    // A graph cut by its node or edge cap, or a module whose fact lists were cut, is not complete
-    // either, whatever the module page shows.
-    let capped_graph = lims.iter().any(|l| matches!(l.code.as_str(), "node_cap" | "edge_cap" | "facts_truncated"));
+    // A graph cut by its node or edge cap, a full list, or a module whose fact lists were cut, is not
+    // complete either, whatever the module page shows.
+    let capped_graph = lims.iter().any(|l| matches!(l.code.as_str(), "node_cap" | "edge_cap" | "list_cap" | "facts_truncated"));
     let mut coverage = if complete_modules {
         Coverage {
-            status: if read >= listed && !unlisted {
-                craft_anything_evidence::CoverageStatus::Complete
-            } else {
-                craft_anything_evidence::CoverageStatus::Partial
-            },
+            status: if read >= listed { craft_anything_evidence::CoverageStatus::Complete } else { craft_anything_evidence::CoverageStatus::Partial },
             examined: Some(read),
             total: Some(listed),
             next_offset: None,
@@ -462,11 +520,11 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
         coverage.total = None;
     }
-    if capped_graph {
+    if capped_graph || unlisted {
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_app_map", subject, env(ctx))
-        .params(json!({"input_path": p.input_path, "include_node_modules": p.include_node_modules, "max_nodes": p.max_nodes, "offset": p.offset, "limit": p.limit, "source_paths": p.source_paths}))
+        .params(json!(p))
         .result(result)
         .summary(summary)
         .confidence(Confidence::Derived)
@@ -474,7 +532,7 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
         .coverage(coverage)
         .location(Location::new("path", p.input_path.clone()));
     if !complete_modules {
-        b = b.limitation(Limitation::new("paged_modules", "Only one page of module summaries is included; tools that take this evidence need every module, so pass the input path to them or use offset=0 with a limit above modules_total."));
+        b = b.limitation(Limitation::new("paged_modules", "Only one page of module summaries is included; tools that take this evidence need every module, so they read the app again with the same options, and it must be unchanged. To keep them all here, use offset=0 with a limit above modules_total."));
     }
     if let Some(m) = &g.entry_points.main {
         b = b.location(Location::new("module", m.clone()).with_label("main"));
@@ -502,9 +560,12 @@ pub(crate) fn load_graph_with_limitations(ctx: &Ctx<'_>, v: &Value) -> Result<(A
         serde_json::from_value(ev.result.clone()).map_err(|e| ToolError::invalid(format!("evidence {} does not hold an application graph: {e}", ev.id)))?;
     let mut lims = ev.limitations.clone();
     if shown < total {
-        // A paged record: re-analyse the recorded input for the full module list.
+        // A paged record: re-analyse the recorded input for the full module list, with the options
+        // it was made with, since others give another graph.
         if let Some(path) = ev.params.get("input_path").and_then(Value::as_str) {
-            let (full, _, full_lims, _) = analyze_to_graph(ctx, &AnalyzeParams::for_path(path))?;
+            let recorded = serde_json::from_value(ev.params.clone()).unwrap_or_else(|_| AnalyzeParams::for_path(path));
+            // Files that don't match their hashes are said, as for a path: here nobody can ask for that.
+            let (full, _, full_lims, _) = analyze_to_graph(ctx, &AnalyzeParams { if_tampered: IntegrityPolicy::Continue, ..recorded })?;
             if full.graph_id != g.graph_id {
                 return Err(ToolError::new(ErrorCode::FileChanged, format!("{path} changed since evidence {} was recorded", ev.id)));
             }
@@ -753,6 +814,61 @@ mod tests {
         assert_eq!(call(&e, "js_app_map", json!({"input_path": bundle})).unwrap()["result"], readable["result"]);
     }
 
+    /// A source path with a typo, a file missing beside an ASAR and one without permission in an
+    /// extra folder made a smaller graph without a word.
+    #[test]
+    fn a_file_that_cant_be_read_is_said() {
+        use super::super::artifact_tools::walk_testing::close;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (main, extra) = (write("main.js", b"console.log('main');\n"), write("extras/extra.js", b"console.log('extra');\n"));
+        let e = Engine::new(crate::testing::session());
+        let missing = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [dir.path().join("extars.js")]})).unwrap_err();
+        assert!(missing.message.contains("extars.js"), "{}", missing.message);
+
+        let said = |v: &Value, name: &str| {
+            assert_eq!(v["coverage"]["status"], "partial", "{v}");
+            v["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().unwrap().contains(&format!("{name} (")))
+        };
+        // Two files are kept beside the archive: this text is as long as the offsets it replaces.
+        let small = b"exports.bridge = 1;\n";
+        let mut asar = fx::asar(&[("main.js", &[b' '; 1000]), ("native/bridge.js", small), ("native/next.js", small)]);
+        for offset in [br#""offset":"1000""#, br#""offset":"1020""#] {
+            let at = asar.windows(15).position(|w| w == offset).unwrap();
+            asar[at..at + 15].copy_from_slice(br#""unpacked":true"#);
+        }
+        let asar = write("app.asar", &asar);
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar})).unwrap(), "native/bridge.js"));
+        // Both are longer than the archive says.
+        for (name, long) in [("bridge", 1400), ("next", 1290)] {
+            write(&format!("app.asar.unpacked/native/{name}.js"), &vec![b' '; long]);
+        }
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_file_bytes": 1350})).unwrap(), "native/bridge.js"));
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 3500})).unwrap(), "native/next.js"));
+        // One that doesn't fit takes no room from the next.
+        let tight = call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 2300})).unwrap();
+        assert!(said(&tight, "native/bridge.js") && !said(&tight, "native/next.js"), "{tight}");
+        assert_eq!(call(&e, "js_app_map", json!({"input_path": asar})).unwrap()["coverage"]["status"], "complete");
+        // The source map beside a script.
+        write("main.js.map", &[b' '; 60]);
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": main, "max_file_bytes": 50})).unwrap(), "main.js.map"));
+        std::fs::remove_file(dir.path().join("main.js.map")).unwrap();
+
+        let Some(closed) = close(&extra) else { return };
+        let inside = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [dir.path().join("extras")]}));
+        let named = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [extra]}));
+        let itself = call(&e, "js_app_map", json!({"input_path": dir.path().join("extras")}));
+        drop(closed);
+        assert!(said(&itself.unwrap(), "extra.js"));
+        assert!(said(&inside.unwrap(), "extras/extra.js"));
+        assert!(named.unwrap_err().message.contains("extra.js"));
+    }
+
     /// A graph cut by its edge cap is partial, with the cap named.
     #[test]
     fn an_app_map_cut_by_its_edge_cap_is_partial() {
@@ -787,6 +903,90 @@ mod tests {
         assert_eq!(r["coverage"]["status"], "partial", "{r}");
     }
 
+    /// The code of the dependencies is read when it is asked for, after the app's own files, so that
+    /// a limit leaves those.
+    #[test]
+    fn an_app_map_reads_the_code_of_dependencies_last() {
+        let files = [
+            ("my_node_modules/my_node_modules/own.js", ""),
+            ("my_node_modules/own.js", ""),
+            ("node_modules/my_node_modules/package.json", r#"{"name":"my_node_modules","version":"1.0.0"}"#),
+            ("node_modules/pkg/index.js", "fetch('https://example.com/usage');"),
+            ("node_modules/pkg/index.js.map", r#"{"version":3,"sources":["index.ts"],"mappings":""}"#),
+            ("package.json", r#"{"name":"app","main":"src/main.js"}"#),
+            ("src/main.js", "require('pkg');"),
+        ];
+        let own = ["my_node_modules/my_node_modules/own.js", "my_node_modules/own.js", "src/main.js"];
+        let dir = tempfile::tempdir().unwrap();
+        let app = fx::write_files(&dir.path().join("app"), &files.map(|(path, text)| (path, text.to_string()))).unwrap();
+        let bytes = files.map(|(path, text)| (path, text.as_bytes()));
+        let (asar, zip) = (dir.path().join("app.asar"), dir.path().join("app.zip"));
+        std::fs::write(&asar, fx::asar(&bytes)).unwrap();
+        std::fs::write(&zip, fx::zip_stored(&bytes)).unwrap();
+        let e = Engine::new(crate::testing::session());
+        for input in [app, asar, zip] {
+            let map = |dependencies: bool, max_files: usize| {
+                let r = call(&e, "js_app_map", json!({"input_path": input, "include_node_modules": dependencies, "max_files": max_files})).unwrap();
+                let modules: Vec<_> = r["result"]["modules"].as_array().unwrap().iter().map(|m| m["path"].clone()).collect();
+                (modules, r)
+            };
+            let (modules, without) = map(false, 5);
+            assert_eq!(modules, own);
+            assert_eq!(without["result"]["vendors"][0]["name"], "my_node_modules", "{without}");
+            let (modules, all) = map(true, 7);
+            assert_eq!(modules, [own[0], own[1], own[2], "node_modules/pkg/index.js"], "{all}");
+            assert_eq!(all["result"]["source_maps"][0]["sources"], json!(["index.ts"]), "{all}");
+            assert_eq!(all["coverage"]["status"], "complete", "{all}");
+            assert_eq!(map(true, 4).0, own);
+        }
+    }
+
+    /// pnpm keeps the packages in a hidden folder and puts links to them. Those whose code isn't
+    /// read are named, and the map is partial.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_is_only_a_link_is_named_unless_its_code_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = || "exports.a = 1;".to_string();
+        let app = fx::write_files(
+            &dir.path().join("app"),
+            &[
+                ("package.json", r#"{"name":"app","main":"main.js"}"#.to_string()),
+                ("main.js", code()),
+                ("packages/member/index.js", code()),
+                ("node_modules/.pnpm/stored@1.0.0/node_modules/stored/index.js", code()),
+            ],
+        )
+        .unwrap();
+        let beside = fx::write_files(&dir.path().join("beside"), &[("index.js", code()), ("node_modules/own/index.js", code())]).unwrap();
+        let store = app.join("node_modules/.pnpm/stored@1.0.0/node_modules/stored");
+        for (link, to) in [
+            (app.join("node_modules/stored"), &store),
+            (app.join("node_modules/member"), &app.join("packages/member")),
+            (app.join("node_modules/app"), &app),
+            (app.join("node_modules/beside"), &beside),
+            (app.join("node_modules/gone"), &dir.path().join("gone")),
+            (beside.join("node_modules/far"), &store),
+            (beside.join("elsewhere"), &store),
+        ] {
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+        let e = Engine::new(crate::testing::session());
+        let map = |dependencies: bool, extra: &[&std::path::PathBuf]| {
+            let r = call(&e, "js_app_map", json!({"input_path": app, "include_node_modules": dependencies, "source_paths": extra})).unwrap();
+            let said = r["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unlisted_folders").cloned().unwrap_or_default();
+            let said = said["message"].as_str().unwrap_or_default().split_once(": ").map(|(_, names)| names.to_string()).unwrap_or_default();
+            let named: Vec<String> = said.split(", ").filter_map(|n| n.split_once(" (").map(|(name, _)| name.to_string())).collect();
+            (r["coverage"]["status"].as_str().unwrap().to_string(), named)
+        };
+        let answer = |status: &str, named: &[&str]| (status.to_string(), named.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(map(false, &[&beside]), answer("partial", &[]), "dependencies weren't asked for");
+        assert_eq!(map(true, &[]), answer("partial", &["node_modules/beside", "node_modules/stored"]));
+        assert_eq!(map(true, &[&beside]), answer("partial", &["node_modules/stored", "beside/node_modules/far"]));
+        let last_page = call(&e, "js_app_map", json!({"input_path": app, "include_node_modules": true, "offset": 1})).unwrap();
+        assert_eq!(last_page["coverage"]["status"], "partial", "{last_page}");
+    }
+
     /// A module whose facts list was cut is disclosed and makes the map's coverage partial.
     #[test]
     fn an_app_map_with_cut_facts_is_partial_and_disclosed() {
@@ -807,5 +1007,30 @@ mod tests {
         let r = call(&e, "js_app_map", json!({"input_path": dir.path()})).unwrap();
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "facts_truncated"), "{r}");
         assert_eq!(r["coverage"]["status"], "partial", "{r}");
+    }
+
+    /// Each list of a map that holds no more rows is named with the number left out, and the map is
+    /// partial. A list that is just full isn't.
+    #[test]
+    fn an_app_map_with_a_full_list_is_partial_and_counts_what_is_left_out() {
+        let e = Engine::new(crate::testing::session());
+        let lines = ["fetch('/x');\n", "app.get('/x', f);\n", "gql`query Q{a}`;\n", "localStorage.getItem('x');\n", "eval(x);\n"];
+        let map = |last: [usize; 5]| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = |times: [usize; 5]| lines.iter().zip(times).map(|(line, n)| line.repeat(n)).collect::<String>();
+            fx::write_files(dir.path(), &[("a.js", source([5000; 5])), ("b.js", source([5000; 5])), ("c.js", source(last))]).unwrap();
+            call(&e, "js_app_map", json!({"input_path": dir.path()})).unwrap()
+        };
+        let full = map([0; 5]);
+        let cut = map([1, 2, 3, 4, 5]);
+        for list in ["endpoints", "routes", "api_operations", "storage", "effects"] {
+            assert_eq!(full["result"][list].as_array().map(Vec::len), Some(10_000), "{list}");
+            assert_eq!(cut["result"][list], full["result"][list], "{list}");
+        }
+        let note = |r: &Value| r["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "list_cap").map(|l| l["message"].to_string());
+        assert_eq!((note(&full), &full["coverage"]["status"]), (None, &json!("complete")));
+        let said = note(&cut).unwrap();
+        assert!(["endpoints (1)", "routes (2)", "api_operations (3)", "storage (4)", "effects (5)"].iter().all(|list| said.contains(list)), "{said}");
+        assert_eq!(cut["coverage"]["status"], "partial");
     }
 }

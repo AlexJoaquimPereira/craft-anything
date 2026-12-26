@@ -67,11 +67,25 @@ fn subscript_without_an_accessor_keeps_the_type_after_subscript() {
     assert_eq!(dm("_$s1x1SVySiSScipZMV"), "property descriptor for static x.S.subscript(Swift.String) -> Swift.Int");
 }
 
-/// `swift-demangle` decodes none of these: an unknown letter after the accessor, a cut-short
-/// operator after it, and a subscript with no type.
+/// `borrow`, `mutate`, `yielding borrow` and `yielding mutate` (Swift 6.4), and `G`, the getter of a
+/// global constant. Built from small programs with Apple Swift 6.4.4 or constructed, and checked
+/// with `swift-demangle`.
 #[test]
-fn broken_subscript_accessors_are_invalid() {
-    for symbol in ["_$s1x1SVyS2iciX", "_$s1x1SVyS2icigq", "_$s1x1SVcig"] {
+fn newer_accessors_have_their_names() {
+    let accessors = [("b", "borrow"), ("z", "mutate"), ("y", "yielding_borrow"), ("x", "yielding_mutate"), ("G", "getter")];
+    for (letter, name) in accessors {
+        assert_eq!(dm(&format!("$s4main1SV1xSiv{letter}Z")), format!("static main.S.x.{name} : Swift.Int"));
+        assert_eq!(dm(&format!("$s4main1SVyS2ici{letter}")), format!("main.S.subscript.{name} : (Swift.Int) -> Swift.Int"));
+    }
+    assert_eq!(dm("_$s6borrow6HolderV6insideSivz"), "borrow.Holder.inside.mutate : Swift.Int");
+    assert_eq!(dm("_$s4coro5StackV5itemsSaySiGvy.resume.0"), "coro.Stack.items.yielding_borrow : [Swift.Int] with unmangled suffix \".resume.0\"");
+}
+
+/// `swift-demangle` decodes none of these: an unknown accessor, no accessor, an unknown letter after
+/// the accessor, a cut-short operator after it, and a subscript with no type.
+#[test]
+fn broken_accessors_are_invalid() {
+    for symbol in ["$s4main1xSivk", "$s4main1xSiv", "$s4main1xSivD", "_$s1x1SVyS2ici", "_$s1x1SVyS2iciX", "_$s1x1SVyS2icigq", "_$s1x1SVcig"] {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
 }

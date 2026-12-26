@@ -90,6 +90,8 @@ const ACTIONS: &[Action] = &[
     a("paste_pictures",      "attach pictures from the clipboard (Ctrl+V)",    UiOnly("the clipboard belongs to the app; headless callers name picture files")),
     a("reset_usage",         "set an unreadable usage record aside and count a project's builds again", Tool(&["project_usage_reset"])),
     a("raise_asset_budget",  "give a project another default budget for generated assets", Tool(&["project_assets_budget"])),
+    a("set_build_budget",    "set or remove a project's build spending limit",     Tool(&["project_build_budget"])),
+    a("set_command_limit",   "set a project's own command time limit, or use the one in Settings", Tool(&["project_command_limit"])),
     a("set_generate_assets", "let a game's builder generate pictures and 3D models, or not", Tool(&["project_assets_allow"])),
     a("Project › Open folder", "show the project folder in the file manager",  Tool(&["project_open_folder"])),
     a("Project › Details",   "switch to the Experienced workbench",            UiOnly("a view switch")),
@@ -109,6 +111,7 @@ const ACTIONS: &[Action] = &[
     // ---- Settings ----------------------------------------------------------------------------
     a("set_mode",            "Beginner or Experienced",                        Tool(&["settings_set"])),
     a("finish_first_run",    "finish the welcome steps",                       Tool(&["settings_set"])),
+    a("First run › Limits",  "the command time limit and new projects' spending limit, as Settings defaults", Tool(&["settings_set"])),
     a("Settings › Language", "the app's language",                             Tool(&["settings_set"])),
     a("Settings › Projects folder", "where new projects go",                   Tool(&["settings_set"])),
     a("Settings › Ghidra folder and Java", "where Ghidra and Java are",        Tool(&["settings_set"])),
@@ -116,6 +119,10 @@ const ACTIONS: &[Action] = &[
     a("Settings › Ask before running", "consent before running programs",     Tool(&["settings_set"])),
     a("Settings › Auto mode", "decide routine questions automatically",        Tool(&["settings_set"])),
     a("Settings › Asset budget", "budget for generated assets",                Tool(&["settings_set"])),
+    a("Settings › Command time limit", "the ceiling for a builder's own commands", Tool(&["settings_set"])),
+    a("Settings › Spending limit for new projects", "what a new project's API-key builds may spend", Tool(&["settings_set"])),
+    a("Settings › Show the limits before a new project's first build", "a card naming a new project's limits before its first build, or a feed line", Tool(&["settings_set"])),
+    a("Settings › Draw the window with", "the renderer the window starts with (Windows)", Tool(&["settings_set"])),
     a("Settings (all)",      "see every setting",                              Tool(&["settings_show"])),
     a("Theme",               "light or dark",                                  UiOnly("a look, not a product action (it is stored in settings, so settings_set theme also works)")),
     a("set_ui_scale",        "magnify the app window or reset to 100%",       UiOnly("window presentation only; does not change documents or the system display scale")),
@@ -175,7 +182,9 @@ const ACTIONS: &[Action] = &[
 const PLUMBING: &[(&str, &str)] = &[
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
+    ("clear_lists", "part of opening a file or picking a target: the workbench lists are read again"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),
+    ("fresh_conversation_asked", "shows the rebuild_conversation_restart result on the open project's page"),
     ("run_tool_with", "dispatches run_tool with the caller's investigation-detachment choice"),
     ("act_detached", "dispatches a button's registered tool after detaching its investigation"),
     ("act_with", "shared worker dispatch for act and act_detached"),
@@ -200,12 +209,13 @@ const PLUMBING: &[(&str, &str)] = &[
     ("paste_done", "continues a requested send after its pending paste finishes"),
     ("pasted", "applies the paste_pictures worker's result to the original screen"),
     ("deliver", "continues send_message after its attachments are copied"),
-    ("show_update_outcome_on_start", "native startup queues the previous helper result for the first window frame; no document action"),
+    ("renderer_choice_set_aside", "native startup says the chosen renderer was set aside; the start decides it, not a document action"),
+    ("show_update_outcome_on_start","native startup queues the previous helper result for the first window frame; no document action"),
+    ("check_for_updates_on_start", "native startup queues the release check Help ▸ Check for Updates runs, for Home's notice; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),
     ("act", "runs a button's tool on a worker (play, preview, open folder)"),
-    ("waiting_question", "finds the question an answer is for"),
     ("acted", "shows a button tool's result (toast, open the preview)"),
     ("engines_found", "a job's result"), ("engine_got", "a job's result"), ("ghidra_got", "a job's result"),
     ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"), ("ghidra_status_cached", "a query; the remembered status verdict the other ghidra queries read"),
@@ -222,13 +232,13 @@ const PLUMBING: &[(&str, &str)] = &[
     ("handle_done", "a job's result"), ("tool_done", "a job's result"),
     ("apply_backends", "shows a numbered worker snapshot shared by the existing Settings actions"),
     ("select_backend", "part of choose_backend; also selects an AI that finished connecting"),
-    ("tick", "the frame loop"), ("show", "drawing"), ("draw", "drawing"), ("toasts", "drawing"), ("shortcuts", "keys"),
+    ("tick", "the frame loop"), ("background", "the frame loop, also while the window is hidden"), ("show", "drawing"), ("draw", "drawing"), ("toasts", "drawing"), ("shortcuts", "keys"),
     ("builder_backend", "part of start_make"), ("need_builder", "part of start_make"), ("start_run", "part of start_make"), ("start_run_with", "part of start_run and continue_build"),
     ("resume", "part of follow_up"), ("resume_with_notes", "part of follow_up and poll_run; carries saved waiting-note identities"),
     ("read_conversation", "requests an existing project's display snapshot without changing its conversation"),
     ("read_conversation_from", "dispatches receipt projection for an existing conversation snapshot"),
     ("remember_queued_user", "keeps the waiting request visible until its run adopts it"),
-    ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"),
+    ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"), ("clear_last_run", "part of launch: forgets the displayed and saved tally for a new attempt"),
     ("thumb_ready", "a job's result"), ("thumb", "drawing"), ("refresh_side_panel", "a view tally"),
     ("previews", "drawing"), ("preview", "drawing"), ("preview_ready", "a job's result"),
 ];
@@ -245,33 +255,36 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Names of `&mut self` methods inside `impl CraftApp { … }` blocks.
 fn craft_app_methods() -> Vec<String> {
+    rust_files(&crate_dir().join("src")).iter().flat_map(|f| craft_app_methods_in(&std::fs::read_to_string(f).unwrap())).collect()
+}
+
+/// [`craft_app_methods`] for one file's text: every visibility (`pub`, `pub(crate)`,
+/// `pub(super)`, `pub(in …)` or none) counts, and so does a receiver rustfmt moved to the next line.
+fn craft_app_methods_in(text: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for f in rust_files(&crate_dir().join("src")) {
-        let text = std::fs::read_to_string(&f).unwrap();
-        let mut inside = false;
-        let mut lines = text.lines();
-        while let Some(line) = lines.next() {
-            if line.starts_with("impl CraftApp ") {
-                inside = true;
-            } else if line == "}" {
-                inside = false;
-            } else if inside {
-                let declaration = line.trim_start();
-                let declaration = declaration
-                    .strip_prefix("pub(")
-                    .and_then(|rest| rest.split_once(')'))
-                    .map(|(_, rest)| rest.trim_start())
-                    .or_else(|| declaration.strip_prefix("pub "))
-                    .unwrap_or(declaration);
-                let Some((name, mut sig)) = declaration.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else { continue };
-                // Rustfmt places a long method's receiver on the next line. Its visibility
-                // and wrapping must not decide whether the action needs an inventory row.
-                if sig.trim().is_empty() {
-                    sig = lines.find(|line| !line.trim().is_empty()).unwrap_or_default();
-                }
-                if sig.trim_start().starts_with("&mut self") {
-                    names.push(name.to_string());
-                }
+    let mut inside = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("impl CraftApp ") {
+            inside = true;
+        } else if line == "}" {
+            inside = false;
+        } else if inside {
+            let declaration = line.trim_start();
+            let declaration = declaration
+                .strip_prefix("pub(")
+                .and_then(|rest| rest.split_once(')'))
+                .map(|(_, rest)| rest.trim_start())
+                .or_else(|| declaration.strip_prefix("pub "))
+                .unwrap_or(declaration);
+            let Some((name, mut sig)) = declaration.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else { continue };
+            // Rustfmt places a long method's receiver on the next line. Its visibility
+            // and wrapping must not decide whether the action needs an inventory row.
+            if sig.trim().is_empty() {
+                sig = lines.find(|line| !line.trim().is_empty()).unwrap_or_default();
+            }
+            if sig.trim_start().starts_with("&mut self") {
+                names.push(name.to_string());
             }
         }
     }
@@ -360,6 +373,32 @@ fn every_craft_app_action_has_a_row() {
         .filter(|m| !methods.iter().any(|x| x == m))
         .collect();
     assert!(gone.is_empty(), "rows name CraftApp methods that no longer exist (renamed or removed): {gone:?}");
+}
+
+/// A method made `pub(crate)` or `pub(super)`, or one whose receiver rustfmt wrapped, must not
+/// drop out of [`every_craft_app_action_has_a_row`] (#2771).
+#[test]
+fn the_method_scan_counts_every_visibility() {
+    let source = "\
+impl CraftApp {
+    pub fn plain_pub(&mut self) {}
+    fn private(&mut self) {}
+    pub(crate) fn crate_visible(&mut self, x: u8) {}
+    pub(super) fn parent_visible(&mut self) {}
+    pub(in crate::project) fn path_visible(&mut self) {}
+    pub(crate) fn wrapped(
+        &mut self,
+        a: u8,
+    ) {}
+    pub(crate) fn reads_only(&self) -> u8 { 0 }
+    pub(crate) fn no_receiver() -> u8 { 0 }
+}
+
+impl Other {
+    pub(crate) fn not_craft_app(&mut self) {}
+}
+";
+    assert_eq!(craft_app_methods_in(source), ["plain_pub", "private", "crate_visible", "parent_visible", "path_visible", "wrapped"]);
 }
 
 #[test]

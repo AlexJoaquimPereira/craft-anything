@@ -81,7 +81,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
         h.run_steps(3);
         assert_eq!(i18n::language(), other, "language choice at {choice_rect:?}");
         assert_eq!(h.state().settings.language, other);
-        let selected = h.state().engine.session().settings.clone();
+        let mut selected = h.state().engine.session().settings.clone();
         assert_eq!(selected.language, other, "the UI must propagate the choice to the engine session");
 
         // Verify the persisted settings representation and the next startup using only a
@@ -217,6 +217,7 @@ fn builder_replacement_notices(dir: &Path) {
             },
             reason: "Fixture".into(),
             needs_key: false,
+            reason_parts: None,
         }]);
         let hub = h.state().hub.clone();
         let blocked = dir.join("blocked");

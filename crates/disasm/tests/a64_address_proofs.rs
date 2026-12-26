@@ -147,3 +147,33 @@ fn known_immediates_and_ordinary_import_loads_stay_resolved() {
     assert_eq!(program.functions.get(&entry).unwrap().calls[0].import.as_deref(), Some("puts"));
     assert!(program.xrefs_from.get(&(entry + 12)).unwrap().iter().any(|reference| reference.to == slot));
 }
+
+#[test]
+fn a_linkers_long_jump_leads_to_its_target() {
+    let after = |register: u32, offset: u32, branch: u32| {
+        let mut constants = ArmConsts::default();
+        apply(&mut constants, 0xb000_0000 | register, 0x1000); // adrp xN, next page
+        apply(&mut constants, 0x9100_0000 | offset << 10 | register << 5 | register, 0x1004); // add xN, xN, #offset
+        apply(&mut constants, branch | register << 5, 0x1008).flow
+    };
+    let (br, blr) = (0xd61f_0000, 0xd63f_0000);
+    assert_eq!(after(16, 0x10, br), Flow::Jump { target: 0x2010 });
+    assert_eq!(after(17, 0x10, br), Flow::Jump { target: 0x2010 });
+    // A program's own jumps go through any register, and another path may bring another address.
+    assert_eq!(after(8, 0x10, br), Flow::IndirectJump { slot: None });
+    assert_eq!(after(16, 0x10, blr), Flow::IndirectCall { slot: None });
+    // No instruction starts there.
+    assert_eq!(after(16, 0x12, br), Flow::IndirectJump { slot: None });
+
+    // The words of the program: adrp x1; add x1; then cbz x0 to the long jump, else return 0.
+    let (_, entry, _) = elf_program(&[]);
+    let to = |target: u64| 0x9100_0210 | ((target & 0xfff) as u32) << 10; // add x16, x16, #target
+    let far = entry + 0x40;
+    let long_jump = [0xb400_0060, 0x5280_0000, 0xd65f_03c0, 0x9000_0010, to(far), 0xd61f_0200];
+    let padding = [0; 8];
+    let (program, entry, _) = elf_program(&[&long_jump[..], &padding, &[0x5280_0020, 0xd65f_03c0]].concat());
+    let function = program.functions.get(&entry).unwrap();
+    assert!(function.contains(far), "{:x?}", function.blocks);
+    assert_eq!((function.unresolved_indirect_jumps, program.functions.contains_key(&far)), (0, false));
+    assert!(program.xrefs_to.get(&far).is_some_and(|refs| refs.iter().any(|x| x.kind == craft_anything_disasm::XrefKind::Jump)));
+}

@@ -38,6 +38,7 @@ pub mod jsonc;
 pub mod keyed_archive;
 pub mod macho;
 pub mod macho_deps;
+mod macho_exports;
 pub mod nib;
 pub mod node_sea;
 pub mod packed;
@@ -105,6 +106,12 @@ pub fn zip_has_entry(data: &[u8], entry: &str) -> bool {
     zip::has_entry(data, entry)
 }
 
+/// Whether `data` is a script with a ZIP behind it: a Python zipapp, or a JAR with its launch script
+/// in front. What runs such a file finds the archive from the end.
+pub fn is_zip_behind_script(data: &[u8]) -> bool {
+    data.starts_with(b"#!") && zip::parse(data, 1).is_ok_and(|zip| !zip.entries.is_empty())
+}
+
 /// The ASAR reader's own check, so format dispatch and the reader agree on what an ASAR is.
 pub use asar::looks_like_asar;
 
@@ -124,6 +131,17 @@ mod tests {
         mz.resize(0x40, 0);
         mz[0x3c] = 0xff;
         assert!(!pe_is_managed(&mz));
+    }
+
+    /// A script that only writes a ZIP's signature somewhere stays a script.
+    #[test]
+    fn a_zip_behind_a_script_is_told_from_a_script_about_zips() {
+        let zip = craft_anything_testkit::electron::zip_stored(&[("a.txt", b"abc")]);
+        let script = b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n";
+        let behind = |front: &[u8], back: &[u8]| is_zip_behind_script(&[front, back].concat());
+        assert!(behind(script, &zip));
+        assert!(!behind(script, b"printf 'PK\x05\x06\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0' > empty.zip\n"));
+        assert!(!behind(script, b"") && !behind(b"", &zip) && !behind(b"MZ", &zip));
     }
 
     #[test]

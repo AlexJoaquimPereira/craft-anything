@@ -106,12 +106,15 @@ impl Default for MakeDraft {
 
 pub use craft_anything_ai::rebuild::feed::{FeedItem, PlanStatus, PlanStep, UserItem};
 
-/// The first-run steps. Never more than four.
+/// The first-run steps. Never more than five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
+    /// The builds' limits (R5.3): the command time limit, and the spending limit for a builder
+    /// billed to an API key.
+    Limits,
     Purpose,
     Done,
 }
@@ -121,8 +124,9 @@ impl FirstRunStep {
         match self {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
-            FirstRunStep::Purpose => 2,
-            FirstRunStep::Done => 3,
+            FirstRunStep::Limits => 2,
+            FirstRunStep::Purpose => 3,
+            FirstRunStep::Done => 4,
         }
     }
 }
@@ -470,6 +474,14 @@ pub struct UiState {
     /// The ledger size the Saved findings list was last read at; it reads again when it changes.
     #[serde(skip)]
     pub saved_seen: Option<usize>,
+    /// Where the page of Saved findings asked for last starts, counted from the newest record.
+    #[serde(skip)]
+    pub saved_offset: usize,
+    /// The Saved findings list was turned to other records, so it starts at its top once they're
+    /// read. True when that was without the mouse: the focus goes to the first control then, as the
+    /// link that was pressed is gone.
+    #[serde(skip)]
+    pub saved_turned: Option<bool>,
     pub palette: PaletteState,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -713,6 +725,8 @@ impl Default for UiState {
             chat_attachment: None,
             focus_composer: false,
             saved_seen: None,
+            saved_offset: 0,
+            saved_turned: None,
             palette: PaletteState::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,

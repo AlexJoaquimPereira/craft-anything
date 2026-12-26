@@ -210,7 +210,9 @@ fn sniff_zip(bytes: &[u8], lower: &str) -> TargetKind {
 
 /// The kinds the shared table has no signature for, told apart by name and content.
 fn sniff_unsigned(bytes: &[u8], lower: &str) -> TargetKind {
-    if lower.ends_with(".asar") || craft_anything_formats::looks_like_asar(bytes) {
+    if craft_anything_formats::is_zip_behind_script(bytes) {
+        sniff_zip(bytes, lower)
+    } else if lower.ends_with(".asar") || craft_anything_formats::looks_like_asar(bytes) {
         TargetKind::Asar
     } else if lower.ends_with(".plist") && bytes.windows(6).take(512).any(|w| w == b"<plist") {
         TargetKind::Plist
@@ -372,6 +374,9 @@ mod tests {
         assert_eq!(sniff(b"MZ\x90\0", "setup.exe"), TargetKind::Pe);
         assert_eq!(sniff(b"PK\x03\x04", "lib.jar"), TargetKind::Jar);
         assert_eq!(sniff(b"PK\x05\x06\0\0\0\0", "empty.zip"), TargetKind::Zip);
+        let behind_a_script = [b"#!/bin/sh\n".as_slice(), &craft_anything_testkit::electron::zip_stored(&[("a.txt", b"abc")])].concat();
+        assert_eq!(sniff(&behind_a_script, "run.jar"), TargetKind::Jar);
+        assert_eq!(sniff(&behind_a_script, "run"), TargetKind::Zip);
         assert_eq!(sniff(b"<?xml?><plist version=\"1.0\"/>", "Info.plist"), TargetKind::Plist);
         // Media and archives the shared table names are not targets we inspect by kind.
         assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "icon.png"), TargetKind::Unknown);

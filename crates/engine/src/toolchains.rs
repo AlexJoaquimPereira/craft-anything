@@ -66,7 +66,14 @@ struct Table {
 /// Built-in toolchains in detection order. A malformed catalogue is covered by a regression test.
 pub fn catalogue() -> &'static [Toolchain] {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    &TABLE.get_or_init(|| toml::from_str(include_str!("toolchains.toml")).unwrap_or_default()).toolchain
+    &TABLE
+        .get_or_init(|| {
+            toml::from_str(include_str!("toolchains.toml")).unwrap_or_else(|error| {
+                log::error!("the built-in toolchain catalogue is malformed: {error}");
+                Table::default()
+            })
+        })
+        .toolchain
 }
 
 /// The first toolchain whose marker files exist in this folder.
@@ -129,12 +136,23 @@ fn scan_entries(dir: &Path, scan: Scan, candidate: impl Fn(std::fs::DirEntry) ->
 impl Toolchain {
     /// Whether one of the files that name it is in `dir`.
     pub fn is_in(&self, dir: &Path) -> bool {
-        self.found_by.iter().any(|pattern| matching_files(dir, pattern, Scan::First).is_some_and(|f| !f.is_empty()))
+        self.marker_in(dir).is_some()
     }
 
-    /// Whether `dir` is a script-only project of it: a fixed launch file such as `main.py`.
+    /// The first of the files that name it in `dir` (`go.mod`, `Notes.csproj`).
+    pub fn marker_in(&self, dir: &Path) -> Option<PathBuf> {
+        self.found_by.iter().filter_map(|pattern| matching_files(dir, pattern, Scan::First)).flatten().next()
+    }
+
+    /// Whether `dir` is a script-only project of it.
     pub fn has_entrypoint(&self, dir: &Path) -> bool {
-        self.standalone_entrypoints && self.launch.iter().any(|r| !r.file.contains('*') && dir.join(&r.file).is_file())
+        self.entrypoint_in(dir).is_some()
+    }
+
+    /// The fixed launch file that makes `dir` a script-only project of it, such as `main.py`.
+    pub fn entrypoint_in(&self, dir: &Path) -> Option<PathBuf> {
+        let mut fixed = self.launch.iter().filter(|r| self.standalone_entrypoints && !r.file.contains('*')).map(|r| dir.join(&r.file));
+        fixed.find(|file| file.is_file())
     }
 
     /// The files in `dir` that say a project is written with it: every match of its markers
@@ -253,10 +271,11 @@ fn python_package_script(app: &Path, bin: &Path) -> Option<PathBuf> {
 /// (a central directory over 16 MB, a damaged archive) doesn't count. Attribute names are
 /// case-insensitive, as the JAR specification has them.
 fn runnable_jar(jar: &Path) -> bool {
+    use crate::tools::java_tools::{attribute, parse_manifest};
     let Ok(mut file) = std::fs::File::open(jar) else { return false };
     let manifest = craft_anything_formats::zip_file::read_named_entry(&mut file, "META-INF/MANIFEST.MF", 1 << 20);
-    let manifest = manifest.ok().flatten().map(|m| crate::tools::java_tools::parse_manifest(&m)).unwrap_or_default();
-    manifest.iter().any(|(name, class)| name.eq_ignore_ascii_case("Main-Class") && !class.is_empty())
+    let manifest = manifest.ok().flatten().and_then(|m| parse_manifest(&m).ok()).unwrap_or_default();
+    attribute(&manifest, "Main-Class").is_some_and(|class| !class.is_empty())
 }
 
 #[cfg(test)]
@@ -345,7 +364,8 @@ mod tests {
     fn java_launch_uses_the_one_runnable_jar() {
         let jar = |manifest: &str| craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", manifest.as_bytes())]);
         let runnable = jar("Manifest-Version: 1.0\r\nMain-Class: app.Main\r\n\r\n");
-        let library = jar("Manifest-Version: 1.0\r\n\r\n");
+        // Of two main classes Java takes the last, here an empty one.
+        let library = jar("Main-Class: app.Main\r\nMain-Class:\r\n\r\n");
         for (marker, folder) in [("pom.xml", "target"), ("build.gradle", "build/libs")] {
             let dir = tempfile::tempdir().unwrap();
             let app = dir.path();

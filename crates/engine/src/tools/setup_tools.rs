@@ -217,7 +217,7 @@ pub struct RemovePluginParams {
     pub id: String,
 }
 
-fn save_settings(ctx: &mut Ctx<'_>, next: Settings) -> Result<String, ToolError> {
+fn save_settings(ctx: &mut Ctx<'_>, mut next: Settings) -> Result<String, ToolError> {
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -500,6 +500,8 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
                 obj.insert("version".into(), json!(ghidra_st.install.as_ref().and_then(|i| i.version_hint.as_ref()).map(|v| v.to_string())));
                 obj.insert("upgrade_available".into(), json!(ghidra_st.state == GhidraState::Legacy));
                 obj.insert("java".into(), ghidra_java_json(&ghidra_st.java));
+                // What is wrong and how to fix it when Ghidra can't decompile on this computer.
+                obj.insert("decompiler_missing".into(), json!(ghidra_st.missing_decompiler.as_ref().map(|m| m.to_string())));
             }
             entry
         })
@@ -590,6 +592,9 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             s.engines.ghidra.install_dir = None;
             s.save_to(&config)?;
         }
+        // Set up, but not able to decompile here yet: said now, not at the first decompile.
+        let missing = s.ghidra_status().missing_decompiler.map(|m| m.to_string());
+        return Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string(), "decompiler_missing": missing})));
     }
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
 }
@@ -636,12 +641,13 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     // Not part of the saved settings, so the round trip above drops them: keep this session's.
     next.engines.only_configured = settings.engines.only_configured;
     next.not_loaded.clone_from(&settings.not_loaded);
+    next.saved.clone_from(&settings.saved);
     Ok(next)
 }
 
 fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetParams = parse_params(params)?;
-    let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
+    let mut next = with_setting(&ctx.session.settings, &p.key, p.value)?;
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -665,6 +671,37 @@ mod tests {
         assert!(with_setting(&s, "version", json!(9)).is_err());
         assert!(with_setting(&s, "auto_mode.inner", json!(1)).is_err());
         assert!(with_setting(&s, "", json!(1)).is_err());
+    }
+
+    /// R2.7: the run of a person's own tests before their request is on, and `settings_set` (the
+    /// CLI, MCP and the app's own save all take this way) turns it off.
+    #[test]
+    fn the_tests_run_before_a_request_can_be_turned_off_by_their_key() {
+        let on = Settings::default();
+        assert!(on.build.baseline_own_tests, "the default holds the build only to what it breaks");
+        let off = with_setting(&on, "build.baseline_own_tests", json!(false)).unwrap();
+        assert!(!off.build.baseline_own_tests);
+        assert!(with_setting(&on, "build.baseline_own_tests", json!("no")).is_err(), "wrong type");
+        let saved = crate::settings::read_settings(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!saved.build.baseline_own_tests, "config.toml keeps it");
+        assert!(crate::settings::read_settings("version = 3\n").unwrap().build.baseline_own_tests, "a config from before it has it on");
+    }
+
+    /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
+    /// app doesn't know is refused, and a config from before the choice draws as it always did.
+    #[test]
+    fn the_renderer_is_chosen_by_its_word_and_older_configs_draw_automatically() {
+        use crate::settings::RendererChoice;
+        let old = crate::settings::read_settings("version = 3\ntheme = \"studio\"\n").unwrap();
+        assert_eq!(old.renderer, RendererChoice::Automatic);
+        for choice in RendererChoice::ALL {
+            let set = with_setting(&old, "renderer", json!(choice.name())).unwrap();
+            assert_eq!(set.renderer, choice);
+            assert_eq!(serde_json::to_value(&set).unwrap()["renderer"], json!(choice.name()), "settings_show shows the same word");
+            let saved = crate::settings::read_settings(&toml::to_string(&set).unwrap()).unwrap();
+            assert_eq!(saved.renderer, choice, "config.toml keeps it");
+        }
+        assert!(with_setting(&old, "renderer", json!("metal")).is_err());
     }
 
     /// Changing a setting rebuilds the settings from their saved form, which has no room for why
@@ -842,6 +879,15 @@ mod tests {
         assert_eq!(out["result"]["path"].as_str(), Some(launcher.display().to_string().as_str()));
         assert_eq!(e.session().settings.engines.ghidra.install_dir.as_deref(), Some(dir.path()), "the folder stays selected");
         assert!(!store.join("ghidra").exists(), "nothing was downloaded into the store");
+        assert!(out["result"]["decompiler_missing"].is_null(), "{out}");
+        // #2890: a setup that ends on a Ghidra that can't decompile here says so, as the listing does.
+        std::fs::create_dir_all(dir.path().join("ghidra_12.2_PUBLIC/Ghidra/Features/Decompiler/os/another_system")).unwrap();
+        let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let missing = &out["result"]["decompiler_missing"];
+        assert!(missing.as_str().is_some_and(|m| m.contains("buildNatives")), "{out}");
+        let list = e.call("engines_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let ghidra = list["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
+        assert_eq!(&ghidra["decompiler_missing"], missing);
     }
 
     #[test]

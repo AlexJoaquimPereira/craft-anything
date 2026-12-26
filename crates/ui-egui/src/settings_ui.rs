@@ -25,7 +25,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
     let available = ctx.content_rect().size() - Vec2::splat(2.0 * theme::space::SM) - frame.total_margin().sum();
     // A modal (dimmed backdrop, Esc or a click outside closes) with a full-size close button;
     // egui's window close box is 14 px.
-    let resp = egui::Modal::new(egui::Id::new("settings-window")).frame(frame).show(ctx, |ui| {
+    let resp = egui::Modal::new(egui::Id::unique("settings-window")).frame(frame).show(ctx, |ui| {
         let width = (ctx.content_rect().width() - 2.0 * theme::space::XXL).min(860.0).min(available.x).max(0.0);
         ui.set_width(width);
         ui.set_max_height(available.y.max(0.0));
@@ -52,7 +52,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
             ui.horizontal_top(|ui| {
                 ui.set_max_height(h);
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(theme::SETTINGS_RAIL_W);
                     egui::ScrollArea::vertical().id_salt("settings-tabs-vertical").auto_shrink([false, false]).min_scrolled_height(h).max_height(h).show(
                         ui,
                         |ui| {
@@ -74,7 +74,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
 
 fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
     let t = Tokens::get(ui.ctx());
-    let id = egui::Id::new("shown-settings-tab");
+    let id = egui::Id::unique("shown-settings-tab");
     let shown = (app.state.settings_tab, horizontal, ui.ctx().content_rect().size());
     let changed = ui.data_mut(|d| {
         let previous = d.get_temp::<(SettingsTab, bool, Vec2)>(id);
@@ -94,14 +94,14 @@ fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
         if !horizontal && tab == SettingsTab::About {
             ui.add_space((height - ui.min_rect().height() - ui.spacing().item_spacing.y - TAB_H).max(theme::space::SM));
         }
-        let id = egui::Id::new(("settings-tab", title));
+        let id = egui::Id::unique(("settings-tab", title));
         let title = tr(title);
         let galley = ui.painter().layout_no_wrap(title.clone(), theme::medium(theme::BODY), if app.state.settings_tab == tab { t.text } else { t.text_dim });
         let w = if horizontal { galley.size().x + theme::icon::MD + 3.0 * theme::space::MD } else { ui.available_width() };
         let on = app.state.settings_tab == tab;
         let (_, rect) = ui.allocate_space(Vec2::new(w, TAB_H));
         let r = ui.interact(rect, id, egui::Sense::click());
-        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &title));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &title));
         if on {
             ui.painter().rect_filled(rect, t.radius, t.accent_soft);
         } else if r.hovered() {
@@ -151,7 +151,7 @@ fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
 
 fn page(app: &mut CraftApp, ui: &mut Ui, h: f32) {
     // The page moves between responsive parents; its widgets keep the same UI identity.
-    ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("settings-page-layout")), |ui| page_content(app, ui, h));
+    ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("settings-page-layout")), |ui| page_content(app, ui, h));
 }
 
 fn page_content(app: &mut CraftApp, ui: &mut Ui, h: f32) {
@@ -160,7 +160,7 @@ fn page_content(app: &mut CraftApp, ui: &mut Ui, h: f32) {
     ui.set_width(w);
     let content_w = (w - ui.spacing().scroll.allocated_width() - theme::SETTINGS_CONTENT_INSET).max(0.0);
     // A new save error starts in view, even if the person was editing near the page's end.
-    let page_id = egui::Id::new("settings-page").with((app.toast_error_revision, app.state.toasts.iter().rfind(|(_, error)| *error).map(|(text, _)| text)));
+    let page_id = egui::Id::unique("settings-page").with((app.toast_error_revision, app.state.toasts.iter().rfind(|(_, error)| *error).map(|(text, _)| text)));
     // Fixed bounds across tabs, with the header outside the scrolling page.
     egui::ScrollArea::vertical().id_salt(page_id).auto_shrink([false, false]).min_scrolled_height(h).max_height(h).max_width(w).show(ui, |ui| {
         ui.set_max_width(content_w);
@@ -210,8 +210,19 @@ fn one_control_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOn
     });
 }
 
-fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     row_with_subtitle(ui, title, &tr(sub), add);
+}
+
+fn row_label_key() -> egui::Id {
+    egui::Id::unique("settings-current-row-label")
+}
+
+fn label_from_row(resp: egui::Response, ui: &Ui) -> egui::Response {
+    match ui.data(|d| d.get_temp::<Option<egui::Id>>(row_label_key())).flatten() {
+        Some(id) => resp.labelled_by(id),
+        None => resp,
+    }
 }
 
 fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
@@ -220,34 +231,42 @@ fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut 
     // The narrow branch adds a controls container. Its descendants must keep their draft,
     // keyboard focus and cursor when moving back to the horizontal row.
     let add = |ui: &mut Ui| {
-        ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("settings-row-controls", title))), add);
+        ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("settings-row-controls", title))), add);
     };
-    let labels = |ui: &mut Ui| {
-        ui.set_width(if narrow { ui.available_width() } else { 280.0 });
+    let labels = |ui: &mut Ui| -> egui::Id {
+        ui.set_width(if narrow { ui.available_width() } else { theme::SETTINGS_LABEL_W });
         let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
-        if narrow {
-            ui.label(title);
+        // A label in a left-to-right layout doesn't wrap by default: a long translated title
+        // would widen the column and push the controls right (#2857). It wraps in the column.
+        let label_id = if narrow {
+            ui.add(egui::Label::new(title).wrap()).id
         } else {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(title);
-            });
-        }
+                ui.add(egui::Label::new(title).wrap()).id
+            })
+            .inner
+        };
         if !sub.is_empty() {
             ui.add(egui::Label::new(RichText::new(sub).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
         }
+        label_id
     };
     if narrow {
         ui.vertical(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             controls(ui, add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     } else {
         ui.horizontal_top(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
             ui.add_space(theme::space::LG);
             // The title and a standard control share a line. Keep the same scope ID as on narrow rows.
             let h = widgets::control_height();
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     }
     ui.add_space(theme::space::MD);
@@ -325,7 +344,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     }
     one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
-        widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("existing-files"), ui.spacing().combo_width, tr(current), |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
                 if widgets::menu_item(ui, app.settings.existing_files == value, tr(label)).clicked() {
                     app.settings.existing_files = value;
@@ -333,6 +352,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     row(ui, "Theme", "", |ui| {
         // System first: it's the default, and the other two are what it picks between.
@@ -383,12 +403,29 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             }
         });
     });
+    // Only Windows picks its renderer; elsewhere the setting is kept but changes nothing.
+    if cfg!(windows) {
+        renderer(app, ui);
+    }
     row(
         ui,
         "Raw agent stream",
         "Adds a Raw tab to the Advanced console: everything each AI is sent and sends back, as it happens, with secrets hidden. It's kept in memory on this computer and never sent anywhere.",
         |ui| {
             widgets::toggle(ui, &mut app.state.show_raw, "Show the Raw tab");
+        },
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    one_control_with_subtitle(
+        ui,
+        "Check for a new version",
+        &tr(
+            "When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.",
+        ),
+        |ui| {
+            if widgets::toggle(ui, &mut app.settings.check_for_updates, "Check quietly").changed() {
+                app.settings_changed();
+            }
         },
     );
     one_control(ui, "Show the welcome again", "Runs the first-run steps next time.", |ui| {
@@ -401,24 +438,62 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     });
 }
 
+/// How the window draws (R5.2), read at the next start. A choice this start set aside (a start with
+/// it never opened the window, or its mark couldn't be saved) is said under it.
+fn renderer(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::settings::RendererChoice;
+    let label = |choice: RendererChoice| if choice == RendererChoice::Automatic { tr("Automatic (recommended)") } else { tr(choice.title()) };
+    let mut sub =
+        tr("Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.");
+    if let Some((chosen, why)) = app.renderer_set_aside.filter(|(c, _)| *c == app.settings.renderer) {
+        let renderer = label(chosen);
+        let said = if why == crate::RendererSetAside::NotRecorded {
+            trf(
+                "Your choice of {renderer} was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open.",
+                &[("renderer", &renderer)],
+            )
+        } else {
+            trf(
+                "{renderer} couldn't open the window, so it draws as Automatic would until you choose another one and start Craft Anything again.",
+                &[("renderer", &renderer)],
+            )
+        };
+        sub = format!("{said} {sub}");
+    }
+    one_control_with_subtitle(ui, "Draw the window with", &sub, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("renderer"), ui.spacing().combo_width, label(app.settings.renderer), |ui| {
+            for choice in RendererChoice::ALL {
+                if widgets::menu_item(ui, app.settings.renderer == choice, label(choice)).clicked() && app.settings.renderer != choice {
+                    app.settings.renderer = choice;
+                    app.settings_changed();
+                }
+            }
+        });
+        label_from_row(r.response, ui);
+    });
+}
+
 fn language(app: &mut CraftApp, ui: &mut Ui) {
     one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
-        widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("lang"), ui.spacing().combo_width, tr(current), |ui| {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
+                crate::theme::install_fonts(ui.ctx());
                 app.settings_changed();
             }
             for l in LANGUAGES {
                 if widgets::menu_item(ui, selected == Some(l.code), l.name).clicked() {
                     app.settings.language = l.code.into();
                     crate::i18n::set_language(l.code);
+                    crate::theme::install_fonts(ui.ctx());
                     app.settings_changed();
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
 }
 
@@ -465,6 +540,10 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);
     });
+    // Under the row, at the page's full width: it holds a path and a command.
+    if crate::engine_ui::no_decompiler_note(app, ui) {
+        ui.add_space(theme::space::MD);
+    }
     row(
         ui,
         "Memory for Ghidra",
@@ -541,8 +620,8 @@ fn billing_words(billing: Billing, tr: impl Fn(&str) -> String) -> (String, Stri
 fn model_options_loading(ui: &mut Ui, backend: &str) {
     ui.add_enabled_ui(false, |ui| {
         controls(ui, |ui| {
-            ui.label(tr("Context window"));
-            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {});
+            let label = ui.label(tr("Context window"));
+            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {}).response.labelled_by(label.id);
         });
     });
 }
@@ -586,7 +665,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     // A saved API key being replaced or forgotten (the keychain work happens off this frame).
     let (mut save_key, mut forget_key) = (None, None);
     // The AI whose Remove was pressed once: asked again before its key is deleted.
-    let confirm_id = egui::Id::new("remove-ai");
+    let confirm_id = egui::Id::unique("remove-ai");
     let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     for b in &app.backends {
         widgets::panel(&t).show(ui, |ui| {
@@ -658,7 +737,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     // account. Saved on Enter or when the field is left; empty is its usual one.
                     if craft_anything_ai::folder_var(b).is_some() {
                         let saved = app.backend_options.get(&b.name).and_then(|o| o.config_dir.clone()).unwrap_or_default();
-                        let id = egui::Id::new(("agent-folder", &b.name));
+                        let id = egui::Id::unique(("agent-folder", &b.name));
                         // What was typed stays until it's saved (or refused, so it can be fixed).
                         if folder_drafts.get(&b.name).is_some_and(|d| d.trim() == saved) && !ui.memory(|m| m.has_focus(id)) {
                             folder_drafts.remove(&b.name);
@@ -684,7 +763,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     let effort = craft_anything_ai::effort_in_use(b, app.backend_options.get(&b.name));
                     let effort_levels = craft_anything_ai::effort_levels(b);
                     if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
-                        let id = egui::Id::new(("remote-agent-program", &b.name));
+                        let id = egui::Id::unique(("remote-agent-program", &b.name));
                         let mut program = ui
                             .data_mut(|d| d.get_temp::<String>(id))
                             .unwrap_or_else(|| app.backend_options.get(&b.name).and_then(|o| o.command.clone()).unwrap_or_default());
@@ -776,18 +855,23 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 }
                             }
                             if !effort_levels.is_empty() {
-                                ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
+                                let label = ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
                                 let shown = effort.map_or("default", craft_anything_ai::Effort::as_str);
-                                widgets::dropdown(("effort", &b.name)).selected_text(shown).show_ui(ui, |ui| {
-                                    // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
-                                    let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
-                                    for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
-                                        if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked() && e != effort
-                                        {
-                                            chosen_effort = Some((b.name.clone(), e));
+                                widgets::dropdown(("effort", &b.name))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
+                                        let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
+                                        for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
+                                            if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked()
+                                                && e != effort
+                                            {
+                                                chosen_effort = Some((b.name.clone(), e));
+                                            }
                                         }
-                                    }
-                                });
+                                    })
+                                    .response
+                                    .labelled_by(label.id);
                             }
                         });
                     }
@@ -797,18 +881,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 let mut changed = false;
                                 ui.add_enabled_ui(!draft.saving, |ui| {
                                     controls(ui, |ui| {
-                                        ui.label(tr("Context window"));
+                                        let ctx_label = ui.label(tr("Context window"));
                                         let label = draft
                                             .context
                                             .and_then(|value| choices.context.iter().find(|choice| choice.value == value))
                                             .map(|choice| tr(&choice.label))
                                             .unwrap_or_else(|| tr("Default"));
-                                        widgets::dropdown(("model-context", &b.name)).selected_text(label).show_ui(ui, |ui| {
-                                            changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
-                                            for choice in &choices.context {
-                                                changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
-                                            }
-                                        });
+                                        widgets::dropdown(("model-context", &b.name))
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
+                                                for choice in &choices.context {
+                                                    changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
+                                                }
+                                            })
+                                            .response
+                                            .labelled_by(ctx_label.id);
                                     });
                                 });
                                 if changed {
@@ -842,7 +930,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 };
                 // One change at a time: jobs finish in any order, so a second change's refresh could land before the
                 // first's and Settings would show the older choice. The row waits for the saving job, as the rate does.
-                let job_id = egui::Id::new(("settings-tool-list-job", &b.name));
+                let job_id = egui::Id::unique(("settings-tool-list-job", &b.name));
                 let pending_job = ui.data(|data| data.get_temp::<u64>(job_id));
                 let pending = app.jobs.running().any(|job| Some(job.id) == pending_job);
                 if !pending && pending_job.is_some() {
@@ -868,7 +956,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 let saved = app.backend_options.get(&b.name).and_then(|o| o.requests_per_minute).unwrap_or_default();
                 // Drafts and pending jobs belong to this backend, independently of the
                 // responsive parent UI or a new error's scroll-area identity.
-                let id = egui::Id::new(("settings-request-rate", &b.name));
+                let id = egui::Id::unique(("settings-request-rate", &b.name));
                 let saved_text = if saved == 0 { String::new() } else { saved.to_string() };
                 let (mut text, pending_job) = ui.data(|data| data.get_temp::<(String, Option<u64>)>(id)).unwrap_or((saved_text.clone(), None));
                 let pending = app.jobs.running().any(|job| Some(job.id) == pending_job);
@@ -1129,6 +1217,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if shown == 0 && !detected.is_empty() && !app.detecting {
         ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
     }
+    // Where a model server would be listed: why LM Studio is missing (#140), and, when no server is
+    // listed, that one is found only while it runs. With nothing found at all, the line above says so.
+    if tab == crate::detect_tabs::DetectTab::Providers && !app.detecting {
+        if app.detect_hints.contains(&craft_anything_ai::detect::DetectHint::LmStudioServerOff) {
+            // It appears when the scan ends, away from keyboard focus.
+            let hint = tr("LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.");
+            let shown = ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+            shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        if !detected.is_empty() && !detected.iter().any(|d| craft_anything_ai::detect::is_local_server(&d.suggestion)) {
+            let line = tr(
+                "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.",
+            );
+            ui.add(egui::Label::new(RichText::new(line).color(t.text_faint)).wrap());
+        }
+    }
     for d in detected.into_iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
         let configured = app.backends.iter().any(|b| b.name == d.suggestion.name);
         let ssh = d.suggestion.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
@@ -1154,16 +1258,18 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     }
                 }
             } else if !d.needs_key && widgets::primary(&mut right_ui, "Add").clicked() {
-                app.add_backend_with_options(d.suggestion.clone(), options.clone(), None);
+                let config = card_config(app, &d);
+                app.add_backend_with_options(config, options.clone(), None);
             }
             let right = right_ui.min_rect();
             // Nothing on the right (a key to paste below instead): the text takes the whole width.
             let text_right = if right.width() > 0.0 { right.left() - ui.spacing().item_spacing.x } else { top.right() };
             let mut left_ui =
                 ui.new_child(egui::UiBuilder::new().max_rect(top.with_max_x(text_right.max(top.left()))).layout(egui::Layout::top_down(egui::Align::Min)));
+            let reason = crate::detect_tabs::reason_words(&d);
             left_ui.add(egui::Label::new(RichText::new(&d.suggestion.name).font(theme::medium(theme::SMALL))).wrap());
             left_ui.add(
-                egui::Label::new(RichText::new(&d.reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
+                egui::Label::new(RichText::new(&reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
             );
             ui.advance_cursor_after_rect(left_ui.min_rect().union(right));
             // A host from ~/.ssh/config may run the agent under another name or path: give it
@@ -1213,6 +1319,11 @@ fn kind_label(b: &BackendConfig) -> String {
     }
 }
 
+/// On a card that is ready because its key is in the environment: lists the service's models.
+const CHOOSE_MODEL: &str = "Choose a model";
+/// Beside the reason why that list didn't come.
+const TRY_AGAIN: &str = "Try again";
+
 /// How a card that asks for a key looks: its field, and the button that adds it.
 pub(crate) struct KeyCard {
     pub first_run: bool,
@@ -1221,8 +1332,24 @@ pub(crate) struct KeyCard {
     pub connect: &'static str,
 }
 
+/// The AI a card adds, with the model picked on it when there is one to be seen. The pick stays: the
+/// card is there until the AI is added, and a second press adds the same.
+pub(crate) fn card_config(app: &CraftApp, d: &Detected) -> BackendConfig {
+    let mut config = d.suggestion.clone();
+    if let Some(choice) = app.card_models.get(&config.name)
+        && choice.shown()
+        && !choice.chosen().is_empty()
+    {
+        config.model = choice.chosen().to_string();
+    }
+    config
+}
+
 /// The key field of a card, then (once a key has been pasted) the models it offers, then the button
 /// that adds the AI with the one chosen. First run and Settings share it.
+///
+/// A card that is ready because its key is in the environment lists its models when asked to:
+/// showing the card alone sends that key nowhere.
 pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: KeyCard) {
     let name = d.suggestion.name.clone();
     let key = {
@@ -1233,18 +1360,30 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
         widgets::named(r, &trf("{name} key", &[("name", &name)]));
         key.trim().to_string()
     };
-    let ask = model_pick::key_looks_real(&key).then(|| Ask { kind: d.suggestion.kind, base_url: d.suggestion.base_url.clone(), key: key.clone() });
-    let listing = ask.is_some();
     let slot = Slot::Card(name.clone());
+    let ask_with = |key: String| Ask { kind: d.suggestion.kind, base_url: d.suggestion.base_url.clone(), key };
+    let ask = if model_pick::key_looks_real(&key) {
+        Some(ask_with(key.clone()))
+    } else {
+        // No key given: the listing takes the one in the environment.
+        (!d.needs_key && model_pick::choice_mut(app, &slot).wanted).then(|| ask_with(String::new()))
+    };
+    let listing = ask.is_some();
     model_pick::drive(app, ui, &slot, ask, &d.suggestion.model, model_pick::Start::Chat);
     ui.add_space(theme::space::XS);
-    let mut connect = false;
+    let (mut connect, mut choose) = (false, false);
     let height = widgets::control_height();
     // Keep the model picker and button centred; stack them if a narrow card cannot fit both.
     let size = theme::ControlSize::Medium;
-    let button_width = widgets::label_galley(ui, &tr(card.connect), size.text(), Tokens::get(ui.ctx()).text).size().x + 2.0 * size.pad_x();
+    let text_width = |label: &str| widgets::label_galley(ui, &tr(label), size.text(), Tokens::get(ui.ctx()).text).size().x;
+    let button_width = text_width(card.connect) + 2.0 * size.pad_x();
     let gap = ui.spacing().item_spacing.x;
-    let narrow = listing && ui.available_width() < button_width + gap + 80.0;
+    let beside = match (listing, d.needs_key) {
+        (true, _) => Some(80.0),
+        (false, false) => Some(text_width(CHOOSE_MODEL)),
+        (false, true) => None,
+    };
+    let narrow = beside.is_some_and(|w| ui.available_width() < button_width + gap + w);
     let actions = |ui: &mut Ui| {
         connect = widgets::primary_icon(ui, None, card.connect, !key.is_empty()).clicked() && !key.is_empty();
         if listing {
@@ -1252,6 +1391,10 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 model_pick::model_picker(ui, ("card-model", &name), model_pick::choice_mut(app, &slot), width);
             });
+        } else if !d.needs_key {
+            // Where the picker comes, under the start of the key field. The picker's typing field has the
+            // same id there, so it takes over the link's keyboard focus.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| choose = widgets::link(ui, CHOOSE_MODEL).clicked());
         }
     };
     if narrow {
@@ -1259,18 +1402,33 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
     } else {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), actions);
     }
+    let mut again = None;
     if listing {
-        model_pick::status_line(ui, model_pick::choice_mut(app, &slot), None);
+        let choice = model_pick::choice_mut(app, &slot);
+        // With the key in the environment nothing can be typed that would ask again.
+        let failed = key.is_empty() && choice.error.is_some();
+        let words = widgets::label_galley(ui, &tr(TRY_AGAIN), theme::CAPTION, Tokens::get(ui.ctx()).text).size().x;
+        let width = ui.available_width() - if failed { words + gap } else { 0.0 };
+        let line = Vec2::new(ui.available_width(), model_pick::STATUS_H);
+        ui.allocate_ui_with_layout(line, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            model_pick::status_line_w(ui, choice, None, width, false);
+            if failed {
+                again = Some(widgets::caption_link(ui, TRY_AGAIN)).filter(egui::Response::clicked);
+            }
+        });
+    }
+    if choose || again.is_some() {
+        let choice = model_pick::choice_mut(app, &slot);
+        choice.want(ask_with(String::new()));
+        // This link goes while the list is on its way.
+        choice.focus_field = again.is_some_and(|link| link.has_focus());
+        ui.ctx().request_repaint();
     }
     if connect {
-        let mut config = d.suggestion.clone();
-        let chosen = model_pick::choice_mut(app, &slot).chosen().to_string();
-        if !chosen.is_empty() {
-            config.model = chosen;
-        }
+        let config = card_config(app, d);
+        app.card_models.remove(&name);
         // The key goes to the keychain; the app keeps no copy of it.
         app.key_inputs.remove(&name);
-        app.card_models.remove(&name);
         app.add_backend(config, Some(key));
     }
 }
@@ -1457,12 +1615,12 @@ fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
 /// A number field; true when it changed.
 /// A number box drawn like the other controls: control height and font, and one width, so a
 /// column of them lines up.
-fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
+pub(crate) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
     let h = widgets::control_height();
     ui.scope(|ui| {
         ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(widgets::CONTROL_TEXT));
         ui.spacing_mut().interact_size = Vec2::new(NUMBER_W, h);
-        ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)).changed()
+        label_from_row(ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)), ui).changed()
     })
     .inner
 }
@@ -1503,6 +1661,44 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Builds at once", "How many projects may build at the same time. More wait their turn.", |ui| {
         changed |= number(ui, &mut b.parallel, 1..=8, "", "");
     });
+    row(
+        ui,
+        "Command time limit",
+        "A builder's command that asks for no time limit stops after 20 minutes, or this limit if it is lower; it may ask for up to this, at most 8 hours (480 minutes). New and existing projects use it unless the project sets its own.",
+        |ui| {
+            let minutes = format!(" {}", tr("min"));
+            changed |= number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
+        },
+    );
+    row_with_subtitle(
+        ui,
+        "Spending limit for new projects",
+        // Looked up here so the translation coverage check sees this description.
+        &tr(
+            "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.",
+        ),
+        |ui| {
+            let mut on = b.spending_limit_usd.is_some();
+            if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
+                b.spending_limit_usd = on.then_some(craft_anything_engine::workspace::BUILD_BUDGET_USD);
+                changed = true;
+            }
+            match &mut b.spending_limit_usd {
+                Some(v) => changed |= number(ui, v, 0.0..=10_000.0, "$", ""),
+                None => {
+                    ui.label(RichText::new(tr("No limit")).color(Tokens::get(ui.ctx()).text_dim));
+                }
+            }
+        },
+    );
+    row(
+        ui,
+        "Show the limits before a new project's first build",
+        "A card names the limits a new project will use, and its build starts when you pick Start. Off, the build's feed names them instead.",
+        |ui| {
+            changed |= widgets::toggle(ui, &mut b.limits_before_first_build, "Show the card").changed();
+        },
+    );
     ui.add_space(theme::space::SM);
     if let Some(bytes) = app.pinned_copy_bytes {
         row(ui, "Pinned builds", "Size", |ui| {
@@ -1522,7 +1718,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     let table = craft_anything_engines::assets::Catalogue::built_in();
     one_control(ui, "Picture model", "What pictures and textures are made with.", |ui| {
         let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
-        widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
+        let r = widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
             for m in table.images() {
                 let cost = m.cost(craft_anything_engines::assets::Shape::Square);
                 let label = if cost > 0.0 {
@@ -1537,6 +1733,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     if table.image_model(app.settings.assets.image_model.as_deref()).is_ok_and(|m| m.id == craft_anything_engines::assets::comfyui::ID) {
         changed |= comfy_rows(app, ui);
@@ -1969,7 +2166,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::create_dir(&path).unwrap(); // Something in config.toml's place that can't be read.
-        let standing_in = craft_anything_engine::Settings::load_from(&path);
+        let mut standing_in = craft_anything_engine::Settings::load_from(&path);
         let e = standing_in.save_to(&path).unwrap_err();
         let fix = e.remediation.clone().unwrap();
         let said = settings_not_saved(&e);
@@ -1981,6 +2178,95 @@ mod tests {
         // Korean, the language this was found in, has the line.
         let ko = crate::i18n::LANGUAGES.iter().find(|l| l.code == "ko").unwrap();
         assert!(ko.source.contains("Couldn't save your settings.\t설정을 저장하지 못했습니다."));
+    }
+
+    /// #2857: a title that wraps in the fixed label column is as tall as its lines (the child UI
+    /// the row allocates is a minimum size and doesn't clip), inside its row and the scroll area's
+    /// clip, with the explanation below its last line; the control column starts where a one-line
+    /// row's does.
+    #[test]
+    fn a_wrapped_row_title_gets_the_height_of_its_lines() {
+        const LONG: &str = "A row title long enough that it needs a second and then a third line in the Settings label column, as a translation can";
+        const SUB: &str = "The explanation under the long title";
+        let context = egui::Context::default();
+        crate::theme::install_fonts(&context);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+        // (top, bottom) of each row and the left edge of its control.
+        let mut rows = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                for (title, sub) in [("Short", ""), (LONG, SUB), ("Short after", "")] {
+                    let top = ui.cursor().top();
+                    let mut left = f32::NAN;
+                    row_with_subtitle(ui, title, sub, |ui| {
+                        left = ui.add_sized(Vec2::new(CONTROL_W, widgets::control_height()), egui::Button::new("x")).rect.left();
+                    });
+                    rows.push((top, ui.cursor().top(), left));
+                }
+            });
+        });
+        output.textures_delta.clear();
+        let text = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == wanted => Some((t.galley.rect.translate(t.pos.to_vec2()), clipped.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted:?} wasn't drawn"))
+        };
+        let (title, clip) = text(LONG);
+        let (sub, _) = text(SUB);
+        let (short, _) = text("Short");
+        let (top, bottom, left) = rows[1];
+        assert!(title.height() > widgets::control_height() && title.height() >= 2.0 * short.height() - 0.5, "title {title:?} isn't wrapped ({short:?})");
+        assert!(title.width() <= theme::SETTINGS_LABEL_W + 0.5, "title {title:?} is wider than its column");
+        assert!(title.top() >= top - 0.5 && title.bottom() <= bottom + 0.5, "title {title:?} outside its row {top}..{bottom}");
+        assert!(clip.contains_rect(title), "title {title:?} clipped by {clip:?}");
+        assert!(sub.top() >= title.bottom() - 0.5 && sub.bottom() <= bottom + 0.5, "explanation {sub:?} not below title {title:?}");
+        assert!((left - rows[0].2).abs() <= 0.5 && (left - rows[2].2).abs() <= 0.5, "control columns {rows:?}");
+        // The row after starts below the whole title, not over its second line.
+        assert!(rows[2].0 >= sub.bottom() - 0.5, "next row at {} over {sub:?}", rows[2].0);
+    }
+
+    /// R5.2: a renderer chosen in Settings that the start set aside is said beside the choice, and
+    /// only while it is still the choice (another one is tried at the next start).
+    #[test]
+    fn renderer_choice_set_aside_is_said_only_while_it_is_the_choice() {
+        use craft_anything_engine::settings::RendererChoice;
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let context = egui::Context::default();
+        theme::install_fonts(&context);
+        let text = |app: &mut CraftApp| {
+            let mut output = context.run_ui(Default::default(), |ui| renderer(app, ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.settings.renderer = RendererChoice::Gl;
+        let shown = text(&mut app);
+        assert!(shown.contains("OpenGL") && !shown.contains("couldn't open"), "{shown}");
+        app.renderer_choice_set_aside(RendererChoice::Gl, crate::RendererSetAside::Failed);
+        assert!(app.state.toasts.is_empty(), "only the start right after the failure says it at once");
+        assert!(text(&mut app).contains("OpenGL couldn't open the window"));
+        app.settings.renderer = RendererChoice::Vulkan;
+        let other = text(&mut app);
+        assert!(other.contains("Vulkan") && !other.contains("couldn't open"), "another choice is tried: {other}");
+        app.renderer_choice_set_aside(RendererChoice::Gl, crate::RendererSetAside::JustFailed);
+        assert_eq!(app.state.toasts.len(), 1, "said at once after the start that failed");
+        // A choice whose mark couldn't be saved says that, not that it failed.
+        app.renderer_choice_set_aside(RendererChoice::Vulkan, crate::RendererSetAside::NotRecorded);
+        assert_eq!(app.state.toasts.len(), 2, "said at once at every start it isn't used");
+        let unsaved = text(&mut app);
+        assert!(unsaved.contains("Your choice of Vulkan was set aside") && !unsaved.contains("couldn't open the window"), "{unsaved}");
     }
 
     #[test]
@@ -2195,6 +2481,28 @@ mod tests {
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
         app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
+    }
+
+    /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
+    /// again after a save.
+    #[test]
+    fn saving_a_key_reads_again_which_keys_are_missing() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let config =
+            BackendConfig { name: "Chat test".into(), kind: BackendKind::Gemini, model: "test-model".into(), base_url: None, ssh_host: None, enabled: true };
+        app.hub.add_backend(config, None).unwrap();
+        app.missing_key.insert("Chat test".into());
+        app.save_backend_key("Chat test".into(), "test-key".into());
+        for _ in 0..1000 {
+            app.take_finished_jobs();
+            if app.missing_key.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.missing_key.is_empty(), "still {:?}", app.missing_key);
+        assert!(app.backends.iter().any(|b| b.name == "Chat test"), "it is still set up");
+        assert!(app.hub.has_key("Chat test"));
     }
 
     /// A failed key save keeps what was typed; a success clears it only when it is still the same
@@ -2866,6 +3174,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -2878,6 +3187,7 @@ mod model_options_tests {
                 },
                 reason: "Found REQUESTY_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -2890,6 +3200,7 @@ mod model_options_tests {
                 },
                 reason: "Paste a key from Google AI Studio.".into(),
                 needs_key: true,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -2902,6 +3213,7 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running with 2 models.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -2914,6 +3226,7 @@ mod model_options_tests {
                 },
                 reason: "Found the claude command on this computer.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
@@ -3053,6 +3366,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3065,6 +3379,7 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
@@ -3110,5 +3425,187 @@ mod model_options_tests {
         assert!(h.state().hub.saved_backend_key("OpenAI").unwrap());
         let stored = std::fs::read_to_string(&keys_path).unwrap_or_default();
         assert!(stored.contains("sk-first-run-key"), "{stored}");
+    }
+
+    /// Settings → AI or the first run, with one card that is ready because its key is in the
+    /// environment, after a second and a half on screen.
+    fn ready_card(first_run: bool) -> (tempfile::TempDir, egui_kittest::Harness<'static, CraftApp>) {
+        use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let keys = KeyStore::file_only(tmp.path().join("keys.toml"));
+        app.hub = std::sync::Arc::new(AiHub::with_stores(app.engine.clone(), tmp.path().join("settings.toml"), keys));
+        app.backends.clear();
+        app.state.first_run = crate::state::FirstRunStep::Brain;
+        app.detected = Some(vec![Detected {
+            suggestion: BackendConfig {
+                name: "OpenRouter".into(),
+                kind: BackendKind::Openrouter,
+                model: "usual/model".into(),
+                // Not the service's own address, so a key in this computer's environment is never used.
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                ssh_host: None,
+                enabled: true,
+            },
+            reason: "Found OPENROUTER_API_KEY in your environment".into(),
+            needs_key: false,
+            reason_parts: None,
+        }]);
+        let mut ready = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                if first_run {
+                    crate::first_run::show(app, ui);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| ai(app, ui));
+                }
+            },
+            app,
+        );
+        h.run_steps(100);
+        (tmp, h)
+    }
+
+    /// The service's answer to the listing that the card waits for.
+    fn models_arrive(h: &mut egui_kittest::Harness<'_, CraftApp>, models: &[&str]) {
+        use crate::model_pick::{Slot, listed};
+        let seq = h.state().card_models["OpenRouter"].awaiting.expect("the models were asked for");
+        let models = models.iter().map(|m| craft_anything_ai::openai::ListedModel::plain((*m).into())).collect();
+        listed(h.state_mut(), &Slot::Card("OpenRouter".into()), seq, Ok(models));
+        h.run_steps(2);
+    }
+
+    /// The card's model control: the first run has a form with one of its own below.
+    fn card_model<'t>(h: &'t egui_kittest::Harness<'_, CraftApp>) -> egui_kittest::Node<'t> {
+        use egui_kittest::kittest::Queryable;
+        let key = h.get_by_label("OpenRouter key").rect().bottom();
+        let below = |n: &egui_kittest::Node| (n.rect().top() - key).abs();
+        h.get_all_by_label("Model").min_by(|a, b| below(a).total_cmp(&below(b))).expect("a model control")
+    }
+
+    /// The model of the AI that the card's own button adds.
+    fn added_model(h: &mut egui_kittest::Harness<'_, CraftApp>, button: &str) -> String {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        // Twice, as a double click does: the card is there until the AI is added.
+        for _ in 0..2 {
+            h.get_all_by_label(button).find(|n| !n.accesskit_node().is_disabled()).expect("the card is ready").click();
+            h.run_steps(2);
+        }
+        let started = std::time::Instant::now();
+        while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
+            for finished in h.state_mut().jobs.poll() {
+                h.state_mut().handle_done(finished);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let added = h.state().hub.backends();
+        assert_eq!(added.len(), 1, "one AI is added");
+        added[0].model.clone()
+    }
+
+    /// A card that is ready because its key is in the environment lists the service's models once
+    /// it is asked to, and adds the AI with the one picked, in Settings → AI and on the first run.
+    #[test]
+    fn a_card_ready_by_an_environment_key_picks_a_model() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        for (first_run, add) in [(false, "Add"), (true, "Use this")] {
+            let (_tmp, mut h) = ready_card(first_run);
+            assert!(h.state().jobs.list.is_empty(), "showing the card sends the key nowhere");
+            let (field, choose) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("Choose a model").rect());
+            assert!((choose.left() - field.left()).abs() < 1.0, "the link {choose:?} starts where the field {field:?} does");
+
+            // By keyboard: the control that takes the link's place, and then the list, has the focus.
+            h.get_by_label("Choose a model").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            assert!(card_model(&h).is_focused(), "the typing field takes over the link's focus");
+            let looking = h.get_by_label("Looking for models…");
+            assert_eq!(looking.accesskit_node().live(), egui::accesskit::Live::Polite, "the answer to the click is announced");
+            models_arrive(&mut h, &["usual/model", "other/model"]);
+            let list = card_model(&h);
+            assert_eq!(list.accesskit_node().role(), egui::accesskit::Role::ComboBox);
+            assert!(list.is_focused(), "the list takes over the typing field's focus");
+            list.click();
+            h.run_steps(2);
+            h.get_by_label("other/model").click();
+            h.run_steps(2);
+            assert_eq!(added_model(&mut h, add), "other/model", "{add} takes the model picked");
+            assert!(!h.state().hub.saved_backend_key("OpenRouter").unwrap(), "the key stays in the environment");
+        }
+    }
+
+    /// A list that didn't come can be asked for again: with the key in the environment there is
+    /// nothing to type that would do it.
+    #[test]
+    fn a_card_asks_again_for_a_list_that_did_not_come() {
+        use craft_anything_engine::evidence::{ErrorCode, ToolError};
+        use egui_kittest::kittest::Queryable;
+
+        for first_run in [false, true] {
+            let (_tmp, mut h) = ready_card(first_run);
+            h.get_by_label("Choose a model").click();
+            h.run_steps(3);
+            let (seq, below) = (h.state().card_models["OpenRouter"].awaiting.expect("the models were asked for"), card_model(&h).rect());
+            assert!(h.query_by_label("Try again").is_none());
+            let refused = ToolError::new(ErrorCode::TimedOut, "no answer");
+            crate::model_pick::listed(h.state_mut(), &crate::model_pick::Slot::Card("OpenRouter".into()), seq, Err(refused));
+            h.run_steps(2);
+            assert!(h.query_by_label("no answer").is_some() && card_model(&h).rect() == below, "the reason is told in its place");
+            h.get_by_label("Try again").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            assert_ne!(h.state().card_models["OpenRouter"].awaiting, Some(seq), "a new request");
+            assert!(h.query_by_label("Try again").is_none() && card_model(&h).is_focused(), "the model field has the focus of the link that is gone");
+            models_arrive(&mut h, &["usual/model", "other/model"]);
+            assert!(card_model(&h).is_focused());
+        }
+    }
+
+    /// A model typed on a card is the one it adds: also when the list comes after it, and not once
+    /// the field it was typed in is gone.
+    #[test]
+    fn a_model_typed_on_a_card_is_used_while_it_shows() {
+        use egui_kittest::kittest::Queryable;
+
+        let (_tmp, mut h) = ready_card(false);
+        h.get_by_label("Choose a model").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        h.get_by_label("Model").type_text("typed/mod");
+        h.run_steps(2);
+        models_arrive(&mut h, &["usual/model", "other/model"]);
+        let field = h.get_by_label("Custom model");
+        assert!(field.is_focused(), "the typing goes on beside the list");
+        field.type_text("el");
+        h.run_steps(2);
+        assert_eq!(added_model(&mut h, "Add"), "typed/model");
+
+        let (_tmp, mut h) = ready_card(false);
+        h.state_mut().key_inputs.insert("OpenRouter".into(), "sk-another-key".into());
+        h.run_steps(2);
+        h.get_by_label("Model").focus();
+        h.run_steps(2);
+        h.get_by_label("Model").type_text("typed/model");
+        h.run_steps(2);
+        h.state_mut().key_inputs.clear();
+        h.run_steps(2);
+        assert!(h.query_by_label("Model").is_none(), "without that key there is nothing to list");
+        h.state_mut().key_inputs.insert("OpenRouter".into(), "sk-another-key".into());
+        h.run_steps(100);
+        models_arrive(&mut h, &["usual/model", "other/model"]);
+        assert_eq!(h.get_by_label("Custom model").value().as_deref(), Some("typed/model"), "the name that came back with the field stays");
+        h.state_mut().key_inputs.clear();
+        h.run_steps(2);
+        assert_eq!(added_model(&mut h, "Add"), "usual/model");
     }
 }

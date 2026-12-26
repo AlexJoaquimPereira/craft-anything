@@ -5,6 +5,7 @@
 use crate::openai::{LOCAL_SERVERS, OpenAi};
 use crate::{BackendConfig, BackendKind, Detected};
 use craft_anything_evidence::ErrorCode;
+use craft_anything_platform::sync::Mutex;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -23,6 +24,44 @@ fn cfg_at(name: &str, kind: BackendKind, model: &str, base: &str) -> BackendConf
     BackendConfig { base_url: Some(base.into()), ..cfg(name, kind, model) }
 }
 
+/// The structured parts of a detected AI's reason, so a UI can translate it without parsing the
+/// English sentence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DetectReason {
+    FoundInEnvironment { variable: String },
+    FoundAgent { name: String, path: String },
+    FoundServerAt { name: String, address: String },
+    FoundServerOneModel { name: String },
+    FoundServerModels { name: String, models: usize },
+    SshHost { host: String, agent: String },
+    GeminiNeedsKey,
+    OpenRouterNeedsKey,
+    OpenCodeGoReady,
+}
+
+impl DetectReason {
+    /// The English sentence for this reason, as shown when no translation is available.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::FoundInEnvironment { variable } => format!("Found {variable} in your environment"),
+            Self::FoundAgent { name, path } => format!("Found {name} at {path}"),
+            Self::FoundServerAt { name, address } => format!("Found {name} running at {address}"),
+            Self::FoundServerOneModel { name } => format!("Found {name} running with 1 model"),
+            Self::FoundServerModels { name, models } => format!("Found {name} running with {models} models"),
+            Self::SshHost { host, agent } => format!("SSH host {host} from ~/.ssh/config (adding it checks that {agent} is installed there)"),
+            Self::GeminiNeedsKey => "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into(),
+            Self::OpenRouterNeedsKey => "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
+            Self::OpenCodeGoReady => "OpenCode Go, with its key in your environment".into(),
+        }
+    }
+}
+
+fn detected(suggestion: BackendConfig, reason: DetectReason, needs_key: bool) -> Detected {
+    let reason_text = reason.sentence();
+    Detected { suggestion, reason: reason_text, reason_parts: Some(reason), needs_key }
+}
+
 /// Environment keys that are set.
 pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
     let mut out = Vec::new();
@@ -32,49 +71,34 @@ pub fn env_keys(get: impl Fn(&str) -> Option<String>) -> Vec<Detected> {
         ("OPENROUTER_API_KEY", "OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
     ] {
         if get(var).is_some_and(|v| !v.trim().is_empty()) {
-            out.push(Detected { suggestion: cfg(name, kind, model), reason: format!("Found {var} in your environment"), needs_key: false });
+            out.push(detected(cfg(name, kind, model), DetectReason::FoundInEnvironment { variable: var.into() }, false));
         }
     }
     // Hosted APIs we know by name. Offered only when their key is already set, like OpenAI and
     // Anthropic, so a paid service is never advertised to someone who has no key for it.
     for p in crate::providers::PROVIDERS {
         if let Some(var) = p.key_names().find(|var| get(var).is_some_and(|v| !v.trim().is_empty())) {
-            out.push(Detected {
-                suggestion: cfg_at(p.name, p.kind, p.default_model, p.base_url),
-                reason: format!("Found {var} in your environment"),
-                needs_key: false,
-            });
+            out.push(detected(cfg_at(p.name, p.kind, p.default_model, p.base_url), DetectReason::FoundInEnvironment { variable: var.into() }, false));
         }
     }
     // A Google AI Studio key is free and the easiest one to get (#646): always offered, found or pasted.
     let gemini = get("GEMINI_API_KEY").is_some_and(|v| !v.trim().is_empty());
-    out.push(Detected {
-        suggestion: cfg(GEMINI_NAME, BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL),
-        reason: if gemini {
-            "Found GEMINI_API_KEY in your environment".into()
-        } else {
-            "Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)".into()
-        },
-        needs_key: !gemini,
-    });
+    let gemini_reason = if gemini { DetectReason::FoundInEnvironment { variable: "GEMINI_API_KEY".into() } } else { DetectReason::GeminiNeedsKey };
+    out.push(detected(cfg(GEMINI_NAME, BackendKind::Gemini, crate::openai::GEMINI_DEFAULT_MODEL), gemini_reason, !gemini));
     // OpenRouter reaches many models with one key: when its key isn't set the card is offered to
     // paste it (with the key set, the first loop above already offers it).
     if !get("OPENROUTER_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
-        out.push(Detected {
-            suggestion: cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL),
-            reason: "OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers".into(),
-            needs_key: true,
-        });
+        out.push(detected(cfg("OpenRouter", BackendKind::Openrouter, crate::openai::OPENROUTER_DEFAULT_MODEL), DetectReason::OpenRouterNeedsKey, true));
     }
     // OpenCode Go: a paid subscription, so it is offered only when its key is already set. Gemini
     // and OpenRouter are offered keyless because they are general model APIs.
     let go = ["OPENCODEGO_API_KEY", "OPENCODE_GO_API_KEY"].iter().any(|v| get(v).is_some_and(|k| !k.trim().is_empty()));
     if go {
-        out.push(Detected {
-            suggestion: cfg_at(OPENCODE_GO_NAME, BackendKind::OpenaiCompatible, crate::openai::OPENCODE_GO_DEFAULT_MODEL, crate::openai::OPENCODE_GO_BASE),
-            reason: "OpenCode Go, with its key in your environment".into(),
-            needs_key: false,
-        });
+        out.push(detected(
+            cfg_at(OPENCODE_GO_NAME, BackendKind::OpenaiCompatible, crate::openai::OPENCODE_GO_DEFAULT_MODEL, crate::openai::OPENCODE_GO_BASE),
+            DetectReason::OpenCodeGoReady,
+            false,
+        ));
     }
     out
 }
@@ -125,9 +149,20 @@ pub fn first_chat_model(models: &[String]) -> Option<String> {
 
 /// One local server: connect, then list models.
 pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
+    probe_local_seen(label, base).1
+}
+
+/// [`probe_local`], and whether something accepted the connection: a server that lists no chat
+/// model, or isn't a model server, is listening though nothing is offered.
+fn probe_local_seen(label: &str, base: &str) -> (bool, Option<Detected>) {
     if !port_open(base, PROBE) {
-        return None;
+        return (false, None);
     }
+    (true, list_local(label, base))
+}
+
+/// What a local server that accepted the connection offers, if it's a model server with a chat model.
+fn list_local(label: &str, base: &str) -> Option<Detected> {
     let timeout = Duration::from_millis(700);
     let server = OpenAi::compatible(label, base, None, "");
     let catalog = match server.model_catalog(timeout, timeout) {
@@ -149,13 +184,13 @@ pub fn probe_local(label: &str, base: &str) -> Option<Detected> {
         None => return None,
     };
     let reason = match models.len() {
-        0 => format!("Found {label} running at {base}"),
-        1 => format!("Found {label} running with 1 model"),
-        n => format!("Found {label} running with {n} models"),
+        0 => DetectReason::FoundServerAt { name: label.into(), address: base.to_string() },
+        1 => DetectReason::FoundServerOneModel { name: label.into() },
+        n => DetectReason::FoundServerModels { name: label.into(), models: n },
     };
     let mut c = cfg(&format!("{label} (local)"), BackendKind::OpenaiCompatible, &model);
     c.base_url = Some(base.to_string());
-    Some(Detected { suggestion: c, reason, needs_key: false })
+    Some(detected(c, reason, false))
 }
 
 /// Agent CLIs on PATH, found with one listing of each folder for all of them.
@@ -172,10 +207,8 @@ fn detect_agent_clis(include: impl Fn(&str) -> bool, probe_timeout: Option<Durat
         .iter()
         .filter(|(id, _, _)| include(id))
         .filter_map(|(id, prog, display)| {
-            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| Detected {
-                suggestion: cfg(display, BackendKind::AgentCli, id),
-                reason: format!("Found {display} at {}", p.display()),
-                needs_key: false,
+            crate::cli_agents::find_program_scan(prog, &mut lookup, probe_budget).map(|p| {
+                detected(cfg(display, BackendKind::AgentCli, id), DetectReason::FoundAgent { name: display.to_string(), path: p.display().to_string() }, false)
             })
         })
         .collect()
@@ -188,6 +221,9 @@ pub enum DetectHint {
     /// The Claude desktop app is installed, but not Claude Code, the `claude` command builds run:
     /// "Claude" installed from its website wasn't found and nothing said why (#259).
     ClaudeDesktopWithoutCli { app: PathBuf },
+    /// LM Studio is installed (its folder is in the home folder), but no address its server may
+    /// use answered: it had no row and nothing said why (#140).
+    LmStudioServerOff,
 }
 
 impl DetectHint {
@@ -196,12 +232,14 @@ impl DetectHint {
             Self::ClaudeDesktopWithoutCli { app } => {
                 format!("The Claude desktop app is installed ({}), but Claude Code, the `claude` command-line tool building uses, isn't.", app.display())
             }
+            Self::LmStudioServerOff => "LM Studio is installed, but its local server isn't running.".to_string(),
         }
     }
 
     pub fn remediation(&self) -> &'static str {
         match self {
             Self::ClaudeDesktopWithoutCli { .. } => "Install Claude Code apart from the desktop app, sign in to it once in a terminal, then look again.",
+            Self::LmStudioServerOff => "Start the server in LM Studio, load a model, then look again.",
         }
     }
 }
@@ -315,15 +353,58 @@ pub(crate) fn lmstudio_port(text: &str) -> Option<u16> {
     doc.get("port").and_then(serde_json::Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0)
 }
 
+/// A settings file's text, unless it's over 1 MiB.
+fn read_small(p: &std::path::Path) -> Option<String> {
+    std::fs::metadata(p).ok().filter(|m| m.len() <= 1024 * 1024).and_then(|_| std::fs::read_to_string(p).ok())
+}
+
+/// The server port LM Studio's settings under `home` name.
+fn lm_studio_settings_port(home: Option<&std::path::Path>) -> Option<u16> {
+    home.into_iter().flat_map(|h| LM_STUDIO_SETTINGS.iter().map(move |f| h.join(f))).find_map(|p| read_small(&p).as_deref().and_then(lmstudio_port))
+}
+
 /// Every local server to probe: the usual addresses, the port LM Studio's settings name, those
 /// OpenCode names elsewhere, then the ports next to LM Studio's. Each address once, under the most
 /// specific name.
-fn local_servers() -> Vec<(String, String)> {
-    let read = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.len() <= 1024 * 1024).and_then(|_| std::fs::read_to_string(p).ok());
-    let home = dirs::home_dir();
-    let lm_port = home.iter().flat_map(|h| LM_STUDIO_SETTINGS.iter().map(move |f| h.join(f))).find_map(|p| read(&p).as_deref().and_then(lmstudio_port));
-    let opencode = opencode_config(|v| std::env::var(v).ok(), home).and_then(|p| read(&p)).as_deref().map(opencode_servers).unwrap_or_default();
+fn local_servers(home: Option<PathBuf>, lm_port: Option<u16>) -> Vec<(String, String)> {
+    let opencode = opencode_config(|v| std::env::var(v).ok(), home).and_then(|p| read_small(&p)).as_deref().map(opencode_servers).unwrap_or_default();
     servers_to_probe(lm_port, opencode)
+}
+
+/// Whether LM Studio is installed for the person whose home folder this is: one of the folders
+/// that hold its settings ([`LM_STUDIO_SETTINGS`]) is there. Only these folders are known.
+fn lm_studio_installed(home: &std::path::Path) -> bool {
+    LM_STUDIO_SETTINGS.iter().filter_map(|f| f.split("/.internal").next()).any(|dir| home.join(dir).is_dir())
+}
+
+/// The addresses LM Studio's server may answer at, as probed: its usual port, the port its
+/// settings name, and the ports next to 1234.
+fn lm_studio_bases(lm_port: Option<u16>) -> Vec<String> {
+    let usual = LOCAL_SERVERS.iter().filter(|(label, _)| *label == "LM Studio").map(|(_, base)| base.to_string());
+    usual.chain(lm_port.into_iter().chain(LM_STUDIO_NEARBY).map(|p| format!("http://127.0.0.1:{p}/v1"))).collect()
+}
+
+/// [`DetectHint::LmStudioServerOff`] when LM Studio is installed under `home` and nothing is
+/// listening at any address its server may use (`listening` says what accepted the scan's
+/// connection). Something listening there that offered nothing (only an embedding model, or an
+/// HTTP error) isn't a server that's off. A probe there that gave no answer in time may have been
+/// LM Studio, so it gets no hint either. A server only OpenCode's settings name, away from those
+/// ports, isn't counted.
+fn lm_studio_hint(home: Option<&std::path::Path>, lm_port: Option<u16>, listening: impl Fn(&str) -> bool, left_out: &[LeftOut]) -> Option<DetectHint> {
+    if !home.is_some_and(lm_studio_installed) {
+        return None;
+    }
+    let bases = lm_studio_bases(lm_port);
+    let same = |base: &str| bases.iter().any(|b| b.trim_end_matches('/') == base.trim_end_matches('/'));
+    let heard = bases.iter().any(|b| listening(b));
+    let unknown = left_out.iter().any(|l| matches!(&l.part, Part::LocalServer { base, .. } if same(base)));
+    (!heard && !unknown).then_some(DetectHint::LmStudioServerOff)
+}
+
+/// Whether a backend is a model server on this computer or its local network, not a hosted API or
+/// an agent program.
+pub fn is_local_server(c: &BackendConfig) -> bool {
+    c.kind == BackendKind::OpenaiCompatible && c.ssh_host.is_none() && c.base_url.as_deref().is_some_and(on_this_network)
 }
 
 /// [`local_servers`] without the files: `lm_port` is the port LM Studio's settings name, and
@@ -421,12 +502,15 @@ impl LeftOut {
 pub struct Detection {
     pub found: Vec<Detected>,
     pub left_out: Vec<LeftOut>,
+    /// Why something people expect wasn't found, from what the scan saw (LM Studio with its server
+    /// off). [`hints`] gives those that need no scan.
+    pub hints: Vec<DetectHint>,
 }
 
 /// `base` as a left-out server is shown: for a valid address, without the `user:password@`, the query
 /// and the fragment that one in a person's OpenCode settings can hold. The app shows it, and can have
 /// it read aloud.
-fn shown_address(base: &str) -> String {
+pub(crate) fn shown_address(base: &str) -> String {
     let Some((scheme, rest)) = base.split_once("://") else { return base.to_string() };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
@@ -486,9 +570,24 @@ pub fn detect_report() -> Detection {
             Err(_) => left_out.push(LeftOut { part, why: Why::NotStarted }),
         }
     };
-    for (i, (label, base)) in local_servers().into_iter().enumerate() {
+    let home = dirs::home_dir();
+    let lm_port = lm_studio_settings_port(home.as_deref());
+    // The addresses where something accepted the connection, offered or not, for the LM Studio hint.
+    let listening = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    for (i, (label, base)) in local_servers(home.clone(), lm_port).into_iter().enumerate() {
         let part = Part::LocalServer { label: label.clone(), base: shown_address(&base) };
-        spawn(i + 10, part, Box::new(move || probe_local(&label, &base).into_iter().collect()));
+        let heard = std::sync::Arc::clone(&listening);
+        spawn(
+            i + 10,
+            part,
+            Box::new(move || {
+                let (open, found) = probe_local_seen(&label, &base);
+                if open {
+                    heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(base);
+                }
+                found.into_iter().collect()
+            }),
+        );
     }
     // Keep pure filesystem CLI lookups separate from OpenCode's version probe (#1111) so a slow
     // OpenCode probe can never starve the rest of the CLI list.
@@ -507,7 +606,11 @@ pub fn detect_report() -> Detection {
     let ssh: Vec<Detected> = hosts.into_iter().flat_map(remote_agents).collect();
     parts.push((100, ssh));
     parts.sort_by_key(|(i, _)| *i);
-    Detection { found: parts.into_iter().flat_map(|(_, v)| v).collect(), left_out }
+    let found: Vec<Detected> = parts.into_iter().flat_map(|(_, v)| v).collect();
+    let heard = listening.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let open = |base: &str| heard.iter().any(|b| b.trim_end_matches('/') == base.trim_end_matches('/'));
+    let hints = lm_studio_hint(home.as_deref(), lm_port, open, &left_out).into_iter().collect();
+    Detection { found, left_out, hints }
 }
 
 /// SSH aliases are suggestions, not proof that an agent is installed there.
@@ -517,11 +620,7 @@ fn remote_agents(host: String) -> Vec<Detected> {
         .map(|(id, label)| {
             let mut c = cfg(&format!("{label} on {host}"), BackendKind::AgentCli, id);
             c.ssh_host = Some(host.clone());
-            Detected {
-                suggestion: c,
-                reason: format!("SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)"),
-                needs_key: false,
-            }
+            detected(c, DetectReason::SshHost { host: host.clone(), agent: label.to_string() }, false)
         })
         .collect()
 }
@@ -566,6 +665,53 @@ mod tests {
         assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "claude_desktop_without_cli");
     }
 
+    /// #140: LM Studio installed with its server off had no row and no reason. Its folder in the home
+    /// folder and nothing listening at its addresses give the hint. No folder, a probe there left
+    /// out, or anything listening there give none: a server that lists only an embedding model, or
+    /// answers with an HTTP error, offers nothing but is running.
+    #[test]
+    fn lm_studio_with_its_server_off_is_explained() {
+        let nothing = |_: &str| false;
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[]), None, "not installed");
+        assert_eq!(lm_studio_hint(None, None, nothing, &[]), None, "no home folder");
+        // An older version's folder counts as well as a newer one's.
+        for dir in [".lmstudio", ".cache/lm-studio"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+            assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[]), Some(DetectHint::LmStudioServerOff), "{dir}");
+        }
+        std::fs::create_dir_all(home.path().join(".lmstudio")).unwrap();
+        // A stand-in server, probed as the scan does: its port, and whether it was listening.
+        let probe = |label: &str, status: &'static str, body: &'static str| {
+            let url = crate::tests::serve(status, body);
+            let port: u16 = url.rsplit(':').next().and_then(|p| p.split('/').next()).and_then(|p| p.parse().ok()).unwrap();
+            let (open, found) = probe_local_seen(label, &url);
+            (port, move |base: &str| open && base == url, found)
+        };
+        // Another server answering doesn't say LM Studio's is on.
+        let (_, ollama, found) = probe("Ollama", "200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#);
+        assert!(found.is_some());
+        assert_eq!(lm_studio_hint(Some(home.path()), None, ollama, &[]), Some(DetectHint::LmStudioServerOff));
+        // LM Studio on the port its settings name: with a chat model, only an embedding model, or an
+        // HTTP error, it's running, though only the first is offered.
+        for (status, body, offered) in [
+            ("200 OK", r#"{"object":"list","data":[{"id":"gemma"}]}"#, true),
+            ("200 OK", r#"{"object":"list","data":[{"id":"nomic-embed-text"}]}"#, false),
+            ("500 Internal Server Error", r#"{"error":"Unexpected endpoint or method."}"#, false),
+        ] {
+            let (port, studio, found) = probe("LM Studio", status, body);
+            assert_eq!(found.is_some(), offered, "{body}");
+            assert_eq!(lm_studio_hint(Some(home.path()), Some(port), studio, &[]), None, "{status} {body}: its server is running");
+        }
+        // A probe of its usual port that gave no answer in time may have been it.
+        let slow = LeftOut { part: Part::LocalServer { label: "LM Studio".into(), base: "http://127.0.0.1:1234/v1".into() }, why: Why::TimedOut };
+        assert_eq!(lm_studio_hint(Some(home.path()), None, nothing, &[slow]), None, "unknown, not off");
+        let hint = DetectHint::LmStudioServerOff;
+        assert!(hint.message().contains("LM Studio") && hint.remediation().contains("Start the server"));
+        assert_eq!(serde_json::to_value(&hint).unwrap()["kind"], "lm_studio_server_off");
+    }
+
     /// Non-Git SSH hosts offer both supported agent suggestions without probing the remote computer.
     #[test]
     fn ssh_hosts_offer_opencode_as_well_as_claude_code() {
@@ -574,6 +720,7 @@ mod tests {
         let oc = &found[1].suggestion;
         assert_eq!(oc.name, "OpenCode on test-box");
         assert_eq!(oc.ssh_host.as_deref(), Some("test-box"));
+        assert_eq!(found[0].reason_parts, Some(DetectReason::SshHost { host: "test-box".into(), agent: "Claude Code".into() }));
     }
 
     #[test]
@@ -581,6 +728,7 @@ mod tests {
         let d = env_keys(|v| (v == "OPENROUTER_API_KEY").then(|| "k".to_string()));
         let find = |name: &str| d.iter().find(|x| x.suggestion.name == name).unwrap_or_else(|| panic!("{name} offered"));
         assert!(find("OpenRouter").reason.contains("OPENROUTER_API_KEY"));
+        assert_eq!(find("OpenRouter").reason_parts, Some(DetectReason::FoundInEnvironment { variable: "OPENROUTER_API_KEY".into() }));
         // Gemini is always offered; without its key it asks for one.
         assert!(find(GEMINI_NAME).needs_key);
         // With its key found, OpenRouter is offered once, as ready.
@@ -616,6 +764,7 @@ mod tests {
         let d = env_keys(|v| (v == "GEMINI_API_KEY").then(|| "k".to_string()));
         let g = d.iter().find(|x| x.suggestion.kind == BackendKind::Gemini).expect("Gemini offered");
         assert!(!g.needs_key && g.reason.contains("GEMINI_API_KEY"));
+        assert_eq!(g.reason_parts, Some(DetectReason::FoundInEnvironment { variable: "GEMINI_API_KEY".into() }));
         assert_eq!(g.suggestion.model, crate::openai::GEMINI_DEFAULT_MODEL);
         assert!(BackendKind::Gemini.needs_key());
     }
@@ -664,6 +813,7 @@ mod tests {
             let found = probe_local("vLLM", &url).unwrap();
             assert_eq!(found.suggestion.name, format!("{label} (local)"));
             assert_eq!(found.reason, format!("Found {label} running with 1 model"));
+            assert_eq!(found.reason_parts, Some(DetectReason::FoundServerOneModel { name: label.into() }));
             assert_eq!(found.suggestion.model, "qwen3-8b");
             assert_eq!(found.suggestion.base_url.as_deref(), Some(url.as_str()));
         }

@@ -6,10 +6,11 @@ use super::native_common::{from_report, hex, image, native, params_json, resolve
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
+use craft_anything_evidence::{Confidence, Coverage, CoverageStatus, Limitation, Location, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<ToolSpec> {
     use Toolset::{Apple, Core, Native};
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Literal text → matching strings, functions and imports → the code that uses them → the functions involved.",
             "Follow a word you see in the app to the code behind it.",
             Core,
-            trace,
+            trace.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<TraceFeatureParams>,
             core_feature_find,
@@ -130,7 +131,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_objc_protocols_list",
             "Objective-C protocols",
-            "Objective-C protocols with their methods, plus Swift protocols from symbols.",
+            "Objective-C protocols with their methods, plus Swift protocols.",
             "List the protocols (interfaces) a Mac or iPhone program defines.",
             Apple,
             e,
@@ -141,7 +142,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_swift_types_list",
             "Swift types",
-            "Swift symbols grouped into classes, structs, enums, protocols, extensions and other, by type path and role (accessor, descriptor, method…).",
+            "The Swift types a program declares and its Swift symbols, grouped into classes, structs, enums, protocols, extensions and other, by type path and role (accessor, descriptor, method…).",
             "See the Swift types in a program.",
             Apple,
             e,
@@ -457,7 +458,8 @@ fn native_function_study(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         .map(|(a, c)| json!({"address": hex(*a), "comment": c}))
         .collect();
     r.result["comments"] = json!(comments);
-    let e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    let mut e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    e.carries_target_content = true;
     let extras = super::native_common::counts_of(&e.result);
     super::detailed(ctx, e, p.detail, extras)
 }
@@ -526,6 +528,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let names = |a: u64| user.get(&a).cloned();
     let mut items = Vec::new();
     let mut ok = 0;
+    let mut lifted = BTreeMap::new();
     let mut locations = Vec::new();
     for (i, a) in p.addresses.iter().enumerate() {
         ctx.cancel.check()?;
@@ -534,6 +537,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             Ok(f) => {
                 let ps = lift(&st.img, &st.prog, f, &names);
                 ok += 1;
+                lifted.insert(f.entry, f);
                 locations.push(Location::address(f.entry));
                 items.push(json!({"input": a, "ok": true, "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": ps.text, "structured": ps.structured, "limitations": ps.limitations.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>()}));
             }
@@ -548,6 +552,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         .coverage(Coverage::complete(n as u64))
         .locations(locations)
         .limitation(Limitation::new("pseudo_code_inferred", "pseudo-C from the clean-room lifter is register-level and approximate"))
+        .limitations(an::undecoded_instructions(lifted.into_values()))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -619,7 +624,7 @@ fn apple_objc_protocols_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     select_document(ctx, &p.document)?;
     let img = image(ctx)?;
     let r = an::objc_protocols(&img.0);
-    from_report(ctx, "apple_objc_protocols_list", params_json(&p), r)
+    swift_report(ctx, "apple_objc_protocols_list", params_json(&p), r)
 }
 
 fn apple_swift_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -631,8 +636,17 @@ fn apple_swift_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         return Err(ToolError::invalid("category must be classes, structs, enums, protocols, extensions or other"));
     }
     let img = image(ctx)?;
-    let r = an::swift_types(&img.0.bin, p.category.as_deref(), p.pattern.as_deref());
-    from_report(ctx, "apple_swift_types_list", params_json(&p), r)
+    let r = an::swift_types(&img.0, p.category.as_deref(), p.pattern.as_deref());
+    swift_report(ctx, "apple_swift_types_list", params_json(&p), r)
+}
+
+/// The report as evidence, which is partial when records of Swift types were left out.
+fn swift_report(ctx: &Ctx<'_>, op: &str, params: Value, r: an::Report) -> Result<ToolOutput, ToolError> {
+    let mut coverage = Coverage::complete(1);
+    if r.limitations.iter().any(|l| l.code == "swift_types") {
+        coverage.status = CoverageStatus::Partial;
+    }
+    Ok(ToolOutput::evidence(super::native_common::report_evidence_with(ctx, op, params, r, coverage)?))
 }
 
 fn apple_dispatch_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -736,6 +750,19 @@ mod tests {
         let r = call(&e, "apple_objc_classes_list", json!({}));
         assert_eq!(r["result"]["classes"].as_array().unwrap().len(), 0);
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "not_macho"));
+    }
+
+    #[test]
+    fn a_swift_type_record_that_cannot_be_read_makes_the_lists_partial() {
+        let whole = 0i32.to_le_bytes();
+        let damaged = 0x100_0000i32.to_le_bytes();
+        for (records, status) in [(&whole[..], "complete"), (&damaged, "partial"), (&whole[1..], "partial")] {
+            let e = engine_with("app", &tk::apple::macho_min(tk::apple::CPU_ARM64, 6, &[], &[("__swift5_types", records)]));
+            for tool in ["apple_swift_types_list", "apple_objc_protocols_list"] {
+                let r = call(&e, tool, json!({}));
+                assert_eq!(r["coverage"]["status"], status, "{tool}: {r}");
+            }
+        }
     }
 
     #[test]

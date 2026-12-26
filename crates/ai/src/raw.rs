@@ -242,9 +242,13 @@ impl RawLog {
 
     fn record_other(&mut self, e: &AgentEvent) {
         match e {
-            AgentEvent::TextDelta { .. } | AgentEvent::Output { .. } => {}
+            // Plan usage is shown with the project's usage, not in the raw stream.
+            AgentEvent::TextDelta { .. } | AgentEvent::Output { .. } | AgentEvent::PlanUsage { .. } => {}
             AgentEvent::Status { text } => {
                 self.push(RawKind::Note, None, None, text);
+            }
+            AgentEvent::PlanUpdated { steps } => {
+                self.push(RawKind::Note, None, None, &scrub_json(&serde_json::json!({"checklist": steps})));
             }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);

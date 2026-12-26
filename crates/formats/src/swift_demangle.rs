@@ -433,7 +433,11 @@ impl<'a> D<'a> {
             }
             let pos_rem = (new_pos % (old_len as i128 + 1)) as usize;
             pos_idx = pos_rem as isize;
-            let ch = char::from_u32(char_val).ok_or("invalid code point")?;
+            // ASCII that can't stand in a plain Swift name, such as the `<` of a C++ template or a
+            // space, is encoded 0xD800 higher, where Unicode has no characters of its own. No name
+            // holds a NUL, which marks a local declaration here.
+            let code = if (0xD801..0xD880).contains(&char_val) { char_val - 0xD800 } else { char_val };
+            let ch = char::from_u32(code).ok_or("invalid code point")?;
             if pos_rem <= output.len() {
                 output.insert(pos_rem, ch);
             } else {
@@ -910,20 +914,23 @@ impl<'a> D<'a> {
     }
 
     fn accessor(&mut self) -> R<Option<&'static str>> {
-        let Some(c) = self.peek() else { return Ok(None) };
-        let a = match c {
-            b'g' => "getter",
+        let a = match self.peek().ok_or("expected an accessor")? {
+            // `G` is the getter of a global constant.
+            b'g' | b'G' => "getter",
             b's' => "setter",
-            b'G' => "global getter",
             b'w' => "willset",
             b'W' => "didset",
             b'm' => "materializeForSet",
             b'M' => "modify",
             b'r' => "read",
+            b'b' => "borrow",
+            b'z' => "mutate",
+            b'y' => "yielding_borrow",
+            b'x' => "yielding_mutate",
             b'a' | b'l' => return self.addressor().map(Some),
             b'i' => "init",
             b'p' => "",
-            _ => return Ok(None),
+            _ => return Err("unsupported accessor".into()),
         };
         self.pos += 1;
         Ok(Some(a))
@@ -1026,8 +1033,8 @@ impl<'a> D<'a> {
     }
 
     /// `Tu`, `TY` and `TQ`: the async function pointer, or the suspend or await resume function,
-    /// of the function before it. The operand is a function, a type or another global (a thunk of
-    /// a thunk is allowed); a bare name, a marker or a module is not.
+    /// of the function before it; `Tw` and a letter take the same operand. It is a function, a type
+    /// or another global (a thunk of a thunk is allowed); a bare name, a marker or a module is not.
     fn async_thunk(&mut self, prefix: String) -> R<()> {
         let inner = self.pop_type()?;
         self.push(N::Global { prefix, inner: Box::new(inner), suffix: String::new() })
@@ -2306,6 +2313,17 @@ impl<'a> D<'a> {
                     b'x' => "dynamically replaceable key for",
                     b'X' => "dynamically replaceable variable for",
                     b'I' => "dynamically replaceable thunk for",
+                    b'w' => {
+                        let phrase = match self.next()? {
+                            b'b' => "back deployment thunk for",
+                            b'B' => "back deployment fallback for",
+                            b'c' => "coro function pointer to",
+                            b'd' => "default override of",
+                            b'S' => "#_hasSymbol query for",
+                            _ => return Err("unsupported thunk or specialization".into()),
+                        };
+                        return self.async_thunk(phrase.into());
+                    }
                     _ => return Err("unsupported thunk or specialization".into()),
                 };
                 if k == b'S'

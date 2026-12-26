@@ -104,7 +104,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "build_command_run",
             "Run a build command",
-            "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. Default limit 10 minutes, at most 2 hours.",
+            "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. A command that names no time limit stops after 20 minutes; timeout_secs asks for longer, up to the ceiling the person sets (build.command_limit_minutes, 2 hours unless they changed it).",
             "Runs a build step.",
             Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
             schema_of::<CommandParams>,
@@ -212,7 +212,8 @@ fn build_checklist(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 pub struct CommandParams {
     /// The command, run in app/ (`&&` joins steps).
     pub command: String,
-    /// Time limit in seconds (default 600, at most 7200).
+    /// Time limit in seconds (default 1200, or the person's ceiling if it is lower; at most that
+    /// ceiling, 7200 unless they changed it).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -488,6 +489,17 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: WriteParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let path = in_project_or_app(&ws, &p.path, true)?;
+    if path.is_dir() {
+        let candidate = path.join("index.html");
+        let example = shown(&ws, &candidate);
+        // A bare name can fall back to an existing file in app/ on retry.
+        let hint = if in_project_or_app(&ws, &example, true).is_ok_and(|retry| retry == candidate) {
+            format!("Include the file name in path, for example {example} for a web page.")
+        } else {
+            "Include the file name in the project-relative path.".to_string()
+        };
+        return Err(ToolError::invalid(format!("{} is a folder.", shown(&ws, &path))).with_remediation(hint));
+    }
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
@@ -502,10 +514,20 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let ws = workspace(ctx)?;
     let path = in_project_or_app(&ws, &p.path, false)?;
     let text = read_text_for_edit(&path, &p.path)?;
-    let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
+    let (mut old, mut new_text) = (p.old_text.clone(), p.new_text.clone());
+    let mut count = if old.is_empty() { 0 } else { text.matches(old.as_str()).count() };
+    // build_file_read shows lines joined with \n, so text copied from a CRLF file needs its \r back.
+    if count == 0 && old.contains('\n') && text.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        let retry = crlf(&old);
+        count = text.matches(retry.as_str()).count();
+        if count > 0 {
+            (old, new_text) = (retry, crlf(&new_text));
+        }
+    }
     let new = match (count, p.replace_all) {
         (0, _) => return Err(ToolError::invalid(format!("old_text isn't in {}.", p.path)).with_remediation("Read the file again and copy the text exactly.")),
-        (1, _) | (_, true) => text.replace(p.old_text.as_str(), &p.new_text),
+        (1, _) | (_, true) => text.replace(old.as_str(), &new_text),
         (n, false) => {
             return Err(ToolError::invalid(format!("old_text appears {n} times in {}.", p.path))
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
@@ -531,19 +553,23 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let inner = app.join("app");
     let had_inner = inner.is_dir();
-    // The same value the approval was asked under: Unknown never comes from here.
-    let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
+    // Read again: the person may have lowered the project's limit while the command waited for
+    // approval. A project that can't be read now doesn't run it.
+    let now = Workspace::open(&ws.root)?;
+    let ceiling = ctx.session.settings.build.command_limit_for(&now.manifest);
+    let limit = command_limit(p.timeout_secs, ceiling);
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(program)
-        .args([flag, p.command.as_str()])
+    // The shell the approval was asked under (`CommandShell::for_build_commands`).
+    let out = Process::shell(&p.command)
         .cwd(&app)
-        .timeout(Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200)))
+        .timeout(limit)
         .stdout_cap(4 * 1024 * 1024)
         .stderr_cap(4 * 1024 * 1024)
         .cancel_when(move || cancel.is_cancelled())
         .label("the build command")
-        .run()?;
+        .run()
+        .map_err(|e| explain_time_limit(e, limit, ceiling))?;
     let tail = |s: String| -> String {
         let skip = s.len().saturating_sub(OUTPUT_TAIL);
         let mut start = skip;
@@ -572,6 +598,40 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         );
     }
     Ok(ToolOutput::Value(v))
+}
+
+/// How long a build command may run: what it asked for, held to the person's ceiling, else the
+/// default limit, or the ceiling if that is lower (#2429).
+fn command_limit(asked: Option<u64>, ceiling: Duration) -> Duration {
+    asked.map_or_else(|| ceiling.min(crate::settings::COMMAND_DEFAULT_LIMIT), |secs| Duration::from_secs(secs.max(1)).min(ceiling))
+}
+
+/// A command stopped at its time limit (the process's `wall` deadline) tells the builder how long
+/// it ran, how much longer it may ask for, and which commands no limit helps. Other errors pass.
+fn explain_time_limit(e: ToolError, limit: Duration, ceiling: Duration) -> ToolError {
+    let deadline = e.details.as_ref().and_then(|d| d.get("deadline")).and_then(Value::as_str);
+    if e.code != ErrorCode::TimedOut || deadline != Some("wall") {
+        return e;
+    }
+    e.with_remediation(format!(
+        "It ran for {} and was stopped. If the work is real and needs longer, run it again with timeout_secs up to {} ({}). A search of the whole disk, a watcher or a server never ends, so no time limit is long enough for them: run something that finishes instead.",
+        in_words(limit),
+        ceiling.as_secs(),
+        in_words(ceiling)
+    ))
+}
+
+/// A time limit as people say it: whole hours, whole minutes, else seconds.
+fn in_words(d: Duration) -> String {
+    let secs = d.as_secs();
+    let plural = |n: u64, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        plural(secs / 3600, "hour")
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        plural(secs / 60, "minute")
+    } else {
+        plural(secs, "second")
+    }
 }
 
 #[cfg(test)]
@@ -647,6 +707,45 @@ mod tests {
         assert!(call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "nope", "new_text": "x"})).is_err());
         assert!(call(&e, "build_file_read", json!({"path": "../../etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
+    }
+
+    #[test]
+    fn an_edit_copied_from_a_read_lands_in_a_crlf_file_and_keeps_its_line_endings() {
+        let (_d, ws, e) = building();
+        let file = ws.app_dir().join("a.cs");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(&file, "class A\r\n{\r\n    int x;\r\n}\r\n").unwrap();
+        let shown = call(&e, "build_file_read", json!({"path": "app/a.cs", "limit": 2})).unwrap();
+        let old = shown["text"].as_str().unwrap().trim_end().to_string();
+        call(&e, "build_file_edit", json!({"path": "app/a.cs", "old_text": old, "new_text": "class B\n{"})).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "class B\r\n{\r\n    int x;\r\n}\r\n");
+    }
+
+    #[test]
+    fn a_write_to_a_folder_suggests_a_file_in_that_folder() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir().join("pages")).unwrap();
+        for (path, file) in [("app/", "app/index.html"), ("pages", "app/pages/index.html")] {
+            let err = call(&e, "build_file_write", json!({"path": path, "content": "first attempt"})).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.remediation.as_deref().is_some_and(|hint| hint.contains(file)), "{err:?}");
+            assert!(!ws.root.join(file).exists());
+            call(&e, "build_file_write", json!({"path": file, "content": "retry"})).unwrap();
+            assert_eq!(std::fs::read_to_string(ws.root.join(file)).unwrap(), "retry");
+        }
+    }
+
+    #[test]
+    fn a_folder_hint_does_not_redirect_a_root_write_to_the_app() {
+        let (_d, ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/index.html", "content": "keep"})).unwrap();
+        assert_eq!(in_project_or_app(&ws, "index.html", true).unwrap(), ws.app_dir().join("index.html"));
+
+        let err = call(&e, "build_file_write", json!({"path": ".", "content": "new"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        let hint = err.remediation.unwrap();
+        assert!(!hint.contains("index.html"), "{hint}");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("index.html")).unwrap(), "keep");
     }
 
     /// A project file over the read cap is refused instead of being read whole; a file exactly at
@@ -817,6 +916,25 @@ mod tests {
         assert!(ws.app_dir().join("src/lib.rs").is_file());
     }
 
+    /// #3359: on Windows a quoted relative path was read from the drive's root, not app/. Reads only,
+    /// so a failure touches nothing outside the project.
+    #[test]
+    fn quotes_in_a_command_reach_the_shell_as_written() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("two words.txt"), "from app").unwrap();
+        // The second starts and ends with a quote, the case cmd strips quotes from by itself.
+        let commands = if cfg!(windows) {
+            [r#"type "two words.txt""#, r#""cmd" /c type "two words.txt""#]
+        } else {
+            [r#"cat "two words.txt""#, r#""cat" "two words.txt""#]
+        };
+        for command in commands {
+            let r = call(&e, "build_command_run", json!({"command": command})).unwrap();
+            assert_eq!((r["succeeded"].as_bool(), r["stdout"].as_str().map(str::trim)), (Some(true), Some("from app")), "{r}");
+        }
+    }
+
     /// #280: a line longer than a page left reading stuck at it, with nothing shown.
     #[test]
     fn a_line_longer_than_a_page_is_shown_cut() {
@@ -910,6 +1028,52 @@ mod tests {
             let err = call(&e, "build_command_run", json!({"command": command})).unwrap_err();
             assert!(err.message.contains("never allows deleting anything outside the project"), "{command}: {}", err.message);
         }
+    }
+
+    /// #2429: one ceiling for the builder's commands. A command asking for more gets the ceiling;
+    /// a lower ceiling lowers the default too, and a higher one lets a command ask for more.
+    #[test]
+    fn a_build_command_is_held_to_the_persons_ceiling() {
+        let ceiling = |command_limit_minutes| crate::settings::BuildSettings { command_limit_minutes, ..Default::default() }.command_limit();
+        let low = ceiling(5);
+        assert_eq!(command_limit(Some(100_000), low), low, "asking for more than the ceiling gets the ceiling");
+        assert!(command_limit(None, low) <= low);
+        let four_hours = Some(4 * 3600);
+        assert!(command_limit(None, ceiling(480)) < command_limit(four_hours, ceiling(480)), "a command may ask for longer than the default");
+        assert!(command_limit(four_hours, ceiling(480)) > command_limit(four_hours, ceiling(120)), "a higher ceiling lets it ask for more");
+    }
+
+    /// A command stopped at its limit tells the builder how much longer it may ask for, and that
+    /// some commands never end.
+    #[test]
+    fn a_command_stopped_at_its_limit_says_how_long_it_may_ask_for() {
+        let (_d, _ws, e) = building();
+        e.session().settings.build.command_limit_minutes = 1;
+        let wait = if cfg!(windows) { "ping -n 6 127.0.0.1 > nul" } else { "sleep 5" };
+        let err = call(&e, "build_command_run", json!({"command": wait, "timeout_secs": 1})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TimedOut, "{}", err.message);
+        let fix = err.remediation.unwrap_or_default();
+        assert!(fix.contains("timeout_secs up to 60 (1 minute)") && fix.contains("never ends"), "{fix}");
+        // Any other failure keeps its own advice.
+        let other = ToolError::new(ErrorCode::TimedOut, "idle").with_details(json!({"deadline": "idle"}));
+        assert_eq!(explain_time_limit(other, Duration::from_secs(1), Duration::from_secs(60)).remediation, None);
+    }
+
+    /// #2429: a project's own command limit, lower than the one in Settings, is the ceiling its
+    /// builder's commands get; a project without one gets the Settings value.
+    #[test]
+    fn a_projects_own_command_limit_is_its_builders_ceiling() {
+        let (_d, ws, e) = building();
+        e.session().settings.build.command_limit_minutes = 480;
+        let wait = if cfg!(windows) { "ping -n 6 127.0.0.1 > nul" } else { "sleep 5" };
+        let ceiling = |e: &Engine| {
+            let err = call(e, "build_command_run", json!({"command": wait, "timeout_secs": 1})).unwrap_err();
+            err.remediation.unwrap_or_default()
+        };
+        assert!(ceiling(&e).contains("timeout_secs up to 28800"), "no project value: the Settings one");
+        Workspace::open(&ws.root).unwrap().set_person(|m| m.command_limit_minutes = Some(1)).unwrap();
+        let fix = ceiling(&e);
+        assert!(fix.contains("timeout_secs up to 60 (1 minute)"), "the project's lower one: {fix}");
     }
 
     #[test]

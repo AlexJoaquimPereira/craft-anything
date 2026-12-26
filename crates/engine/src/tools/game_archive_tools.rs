@@ -2,6 +2,7 @@
 //! file that describe its contents are read (an Unreal pak's footer and index), and a file taken
 //! out is streamed, so a pak of many gigabytes is fine.
 
+use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, unlisted_limitation, unread_files_note, walk_dir};
 use super::native_common::{params_json, spec};
 use super::static_input::{builder, format_err};
 use super::web_common::{Image, encode_png};
@@ -15,6 +16,7 @@ use craft_anything_formats::unity_texture;
 use craft_anything_formats::unreal_iostore;
 use craft_anything_formats::unreal_pak::{self, Entry, Footer};
 use craft_anything_formats::{pixels, unreal_texture};
+use craft_anything_platform::fs::{Refused, create_new_within, real_folder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,7 +35,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "game_archives_list",
             "List a game's archives",
-            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at most 8 folders deep and at 20000 entries.",
+            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at no more than 20000 files.",
             "Find the files a game keeps its pictures, sounds and models in.",
             Toolset::Formats,
             Effects::EVIDENCE,
@@ -1248,9 +1250,8 @@ pub struct GameFolderParams {
     pub path: String,
 }
 
-/// Folders deep and entries looked at when searching a game's folder.
-const MAX_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 20_000;
+/// Files looked at when searching a game's folder.
+const MAX_FILES: usize = 20_000;
 
 /// Where a Godot pack starts in this file, when one does: at its start, or where a trailer at its
 /// end says, as long as the pack's mark is really there.
@@ -1281,34 +1282,38 @@ fn godot_declared_files(path: &Path) -> Option<u64> {
     Some(u64::from(u32::from_le_bytes(count.try_into().ok()?)))
 }
 
-/// What kind of archive a file is, and the tool that lists it; None when it isn't one.
-fn archive_kind(path: &Path) -> Option<(&'static str, &'static str)> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
+/// What kind of archive a file is, and the tool that lists it; None when it isn't one. An error
+/// when its name says it may be one and it can't be read.
+fn archive_kind(path: &Path) -> std::io::Result<Option<(&'static str, &'static str)>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let head = |n: u64| -> Option<Vec<u8>> {
-        let mut f = File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
+    let head = |n: u64| -> std::io::Result<Vec<u8>> {
+        let mut f = File::open(path)?;
+        let len = f.metadata()?.len();
         let at = if n > 0 { 0 } else { len.saturating_sub(unreal_pak::FOOTER_READ as u64) };
         let n = if n > 0 { n.min(len) } else { len - at };
-        read_at(&mut f, path, at, n).ok()
+        read_at(&mut f, path, at, n).map_err(|e| std::io::Error::other(e.message))
     };
-    match ext.as_str() {
+    Ok(match ext.as_str() {
         // Chromium's .pak files share the extension: an Unreal pak has its footer.
         "pak" => {
-            let len = std::fs::metadata(path).ok()?.len();
+            let len = std::fs::metadata(path)?.len();
             unreal_pak::footer(&head(0)?, len).ok().map(|_| ("unreal_pak", "game_pak_list"))
         }
         "utoc" => Some(("unreal_iostore", "game_iostore_list")),
-        "bundle" | "unity3d" => head(8).filter(|h| h.starts_with(unity_bundle::MAGIC)).map(|_| ("unity_bundle", "game_unity_bundle_list")),
+        "bundle" | "unity3d" => head(8)?.starts_with(unity_bundle::MAGIC).then_some(("unity_bundle", "game_unity_bundle_list")),
         "assets" => Some(("unity_assets", "game_unity_list")),
-        "pck" => head(godot_pck::MAGIC.len() as u64).filter(|h| h.starts_with(godot_pck::MAGIC)).map(|_| ("godot_pck", "core_packed_files_list")),
+        "pck" => head(godot_pck::MAGIC.len() as u64)?.starts_with(godot_pck::MAGIC).then_some(("godot_pck", "core_packed_files_list")),
         // A Godot game can carry its pack at the end of its program.
-        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => godot_start(path).map(|_| ("godot_pck", "core_packed_files_list")),
+        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => {
+            head(1)?;
+            godot_start(path).map(|_| ("godot_pck", "core_packed_files_list"))
+        }
         "" if name == "globalgamemanagers" || name.strip_prefix("level").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
             Some(("unity_assets", "game_unity_list"))
         }
         _ => None,
-    }
+    })
 }
 
 fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1318,33 +1323,23 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         return Err(ToolError::invalid(format!("{:?} isn't a folder", p.path)).with_remediation("Pass the full path of the game's folder."));
     }
     ctx.report(None, format!("Looking through {}", root.display()));
-    let (mut archives, mut seen, mut stack) = (Vec::new(), 0usize, vec![(root.clone(), 0usize)]);
-    while let Some((dir, depth)) = stack.pop() {
+    let options = WalkOptions { max_files: MAX_FILES, max_depth: 64, skip_dir: &|_| false, gitignore: false, include_hidden: true };
+    let walked = walk_dir(&root, &options, &ctx.cancel)?;
+    let (mut archives, mut unread) = (Vec::new(), Vec::new());
+    for file in &walked.files {
         ctx.cancel.check()?;
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES {
-                break;
-            }
-            let Ok(kind) = entry.file_type() else { continue };
-            let path = entry.path();
-            if kind.is_dir() && depth < MAX_DEPTH {
-                stack.push((path, depth + 1));
-            } else if kind.is_file()
-                && let Some((archive, tool)) = archive_kind(&path)
-            {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": size, "list_tool": tool});
+        let path = &file.abs;
+        match archive_kind(path) {
+            Ok(Some((archive, tool))) => {
+                let shown = path.strip_prefix(&root).unwrap_or(path).display().to_string();
+                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": file.size, "list_tool": tool});
                 if archive == "godot_pck" {
-                    row["declared_files"] = json!(godot_declared_files(&path));
+                    row["declared_files"] = json!(godot_declared_files(path));
                 }
                 archives.push(row);
             }
-        }
-        if seen > MAX_ENTRIES {
-            break;
+            Ok(None) => {}
+            Err(e) => unread.push((file.rel.clone(), e.to_string())),
         }
     }
     archives.sort_by(|a, b| a["kind"].as_str().cmp(&b["kind"].as_str()).then(b["size"].as_u64().cmp(&a["size"].as_u64())));
@@ -1355,7 +1350,7 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         [(id, _)] => id,
         _ => "mixed",
     };
-    let truncated = seen > MAX_ENTRIES;
+    let truncated = walked.truncated;
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let summary = if found.is_empty() {
         format!("{name}: no Unreal, Unity or Godot archives found.")
@@ -1364,15 +1359,17 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let mut lims = Vec::new();
     if truncated {
-        lims.push(Limitation::new("entries_capped", format!("Only the first {MAX_ENTRIES} files and folders were looked at.")));
+        lims.push(Limitation::new("entries_capped", format!("{WALK_CUT_NOTE}; at most {MAX_FILES} files are looked at")));
     }
+    lims.extend(unlisted_limitation(&walked.unlisted));
+    lims.extend(unread_files_note(&unread).map(|note| Limitation::new("unread_files", note)));
     let shown_count = archives.len() as u64;
     let b = builder(ctx, "game_archives_list", Subject { kind: "folder".into(), sha256: None, name: Some(name) }, params_json(&p))
         .result(json!({"folder": root.display().to_string(), "engine": engine, "archives": archives, "truncated": truncated}))
         .summary(summary)
         .confidence(Confidence::Observed)
         .limitations(lims)
-        .coverage(if truncated { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
+        .coverage(if truncated || !unread.is_empty() { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
         .location(Location::new("path", p.path.clone()));
     Ok(ToolOutput::evidence(b.build()?))
 }
@@ -1396,16 +1393,15 @@ pub(super) fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
     Ok(out)
 }
 
-/// `rel` (a pak path, `/`-separated) under `root`, or None when a part could climb out or name a drive.
-fn inside(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut out = root.to_path_buf();
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
-            return None;
-        }
-        out.push(part);
-    }
-    Some(out)
+/// The parts of `rel` (a pak path, `/`-separated), or None when a part could climb out or name a drive.
+fn plain_parts(rel: &str) -> Option<Vec<&str>> {
+    rel.split('/').map(|part| (!(part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']))).then_some(part)).collect()
+}
+
+/// Note a refused entry: its line for the examples and its reason's count.
+fn refuse(refused: &mut Vec<String>, reasons: &mut std::collections::BTreeMap<&'static str, usize>, kind: &'static str, line: String) {
+    refused.push(line);
+    *reasons.entry(kind).or_default() += 1;
 }
 
 /// Whether a pak entry can be read here, and whether it's zlib-compressed.
@@ -1521,8 +1517,14 @@ fn encrypted_index(pak: &Pak) -> ToolError {
 fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
     let zlib = readable(e)?;
     let target = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|err| ToolError::io(out.display(), err))?;
+    fill(pak, e, zlib, target, out, out, cancel)
+}
+
+/// Write `e` into `target`, the new, empty file at `out`; a failed copy removes it. Errors name the
+/// file as `named`, the way the person gave its folder.
+fn fill(pak: &mut Pak, e: &Entry, zlib: bool, target: std::fs::File, out: &Path, named: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
     let mut sink = Sink { file: target, hash: Default::default(), written: 0 };
-    if let Err(err) = copy_entry(pak, e, zlib, &mut sink, out, cancel) {
+    if let Err(err) = copy_entry(pak, e, zlib, &mut sink, named, cancel) {
         drop(sink);
         let _ = std::fs::remove_file(out);
         return Err(err);
@@ -1535,8 +1537,8 @@ const MAX_FOLDER_FILES: usize = 5000;
 
 /// Every file under a pak folder into `output`, keeping the layout; files already there are skipped.
 fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, ToolError> {
-    let root = PathBuf::from(&p.output);
-    if !root.is_absolute() {
+    let named = PathBuf::from(&p.output);
+    if !named.is_absolute() {
         return Err(ToolError::invalid("output must be an absolute path"));
     }
     let mut pak = open_pak(ctx, &p.path)?;
@@ -1549,10 +1551,14 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         return Err(ToolError::new(ErrorCode::NotFound, format!("There are no files under {prefix} in {}.", pak.name))
             .with_remediation("game_pak_list shows the paths inside; its filter narrows them."));
     }
+    // `root` is for the checks and the writing; what's reported is the folder as it was named.
+    // Resolved once: links under it are refused, so a hostile pak and a planted link can't write elsewhere (#3031).
+    let root = real_folder(&named)?;
     let limit = p.limit.clamp(1, MAX_FOLDER_FILES);
     let cancel = ctx.cancel.clone();
     let (mut taken, mut there, mut bytes, mut looked) = (0usize, 0usize, 0u64, 0usize);
     let mut refused = Vec::new();
+    let mut reasons = std::collections::BTreeMap::<&'static str, usize>::new();
     for e in &under {
         if taken == limit {
             break;
@@ -1560,25 +1566,39 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         cancel.check()?;
         looked += 1;
         let file = shown(e);
-        let Some(out) = file.get(prefix.len()..).and_then(|rel| inside(&root, rel)) else {
-            refused.push(format!("{file}: its path would leave the folder"));
+        let Some(parts) = file.get(prefix.len()..).and_then(plain_parts) else {
+            refuse(&mut refused, &mut reasons, "unsafe_name", format!("{file}: its path would leave the folder"));
             continue;
         };
-        if out.exists() {
-            there += 1;
-            continue;
-        }
+        let zlib = match readable(e) {
+            Ok(zlib) => zlib,
+            Err(err) => {
+                refuse(&mut refused, &mut reasons, "unsupported", format!("{file}: {}", err.message));
+                continue;
+            }
+        };
+        let (target, out) = match create_new_within(&root, &parts) {
+            Ok(made) => made,
+            Err(Refused::Exists(_)) => {
+                there += 1;
+                continue;
+            }
+            Err(why) => {
+                refuse(&mut refused, &mut reasons, why.kind(), format!("{file}: {}", why.shown_under(&root, &named)));
+                continue;
+            }
+        };
         if taken % 100 == 0 {
             ctx.report(Some(looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
         }
-        let made = out.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|err| ToolError::io(out.display(), err));
-        match made.and_then(|()| take_out(&mut pak, e, &out, &cancel)) {
+        let shown_as = parts.iter().fold(named.clone(), |at, part| at.join(part));
+        match fill(&mut pak, e, zlib, target, &out, &shown_as, &cancel) {
             Ok((size, _)) => {
                 taken += 1;
                 bytes += size;
             }
             Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(err) => refused.push(format!("{file}: {}", err.message)),
+            Err(err) => refuse(&mut refused, &mut reasons, "copy_failed", format!("{file}: {}", err.message)),
         }
     }
     let left = under.len() - looked;
@@ -1586,19 +1606,19 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
     let summary = format!(
         "Took {taken} files ({bytes} bytes) under {prefix} out of {} into {}; {there} were already there and {} couldn't be taken out.{more}",
         pak.name,
-        root.display(),
+        named.display(),
         refused.len()
     );
     let result = json!({
-        "folder": prefix, "output": root.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
-        "already_there": there, "refused": refused.len(), "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
+        "folder": prefix, "output": named.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
+        "already_there": there, "refused": refused.len(), "refused_by_reason": reasons, "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
     });
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
         .result(result)
         .summary(summary)
         .confidence(Confidence::Observed)
         .coverage(Coverage::page(looked as u64, under.len() as u64, 0))
-        .location(Location::new("path", root.display().to_string()));
+        .location(Location::new("path", named.display().to_string()));
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -2325,6 +2345,47 @@ mod tests {
         assert!(e.call("game_archives_list", json!({"path": "relative"}), CallOptions::new(Caller::Mcp)).is_err());
     }
 
+    /// Archives more than eight folders deep, in a folder that couldn't be listed or in a file that
+    /// couldn't be read were left out of a list said to be complete.
+    #[test]
+    fn what_a_games_folder_keeps_from_the_search_is_said() {
+        use super::super::artifact_tools::walk_testing::{assert_names_unlisted, close, unlisted_message};
+        let dir = tempfile::tempdir().unwrap();
+        let deep = "Game.app/Contents/Resources/Data/StreamingAssets/aa/StandaloneOSX/world/one/two";
+        for folder in [deep, "closed"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("world.bundle"), craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let programs = ["game.exe", "game.pak", "game.pck", "ui.bundle"].map(|name| dir.path().join(name));
+        for path in &programs {
+            std::fs::write(path, craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let e = Engine::new(crate::testing::session());
+        let list = || e.call("game_archives_list", json!({"path": dir.path()}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            let mut names: Vec<_> = v["result"]["archives"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().replace('\\', "/")).collect();
+            names.sort();
+            names
+        };
+        let unread =
+            |v: &serde_json::Value| v["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files").map(|l| l["message"].to_string());
+        let whole = list();
+        assert_eq!(names(&whole), [&format!("{deep}/world.bundle"), "closed/world.bundle", "ui.bundle"]);
+        assert_eq!((&whole["coverage"]["status"], unlisted_message(&whole), unread(&whole)), (&json!("complete"), None, None));
+
+        let Some(closed) = close(&dir.path().join("closed")) else { return };
+        let cut = list();
+        drop(closed);
+        assert_eq!(names(&cut), [&format!("{deep}/world.bundle"), "ui.bundle"]);
+        assert_names_unlisted(&cut, "closed");
+        let held: Vec<_> = programs.iter().map(|path| close(path)).collect();
+        let cut = list();
+        drop(held);
+        assert_eq!((names(&cut).len(), &cut["coverage"]["status"]), (2, &json!("partial")), "{cut}");
+        let said = unread(&cut).unwrap();
+        assert!(["game.exe (", "game.pak (", "game.pck (", "ui.bundle ("].iter().all(|name| said.contains(name)), "{said}");
+    }
+
     #[test]
     fn finds_godot_packs_on_their_own_and_inside_a_program() {
         use craft_anything_testkit::games::{GodotFile, godot_embedded, godot_pck};
@@ -2416,10 +2477,69 @@ mod tests {
 
     #[test]
     fn a_pak_path_never_leaves_the_folder() {
-        let root = std::path::Path::new("/out");
-        assert_eq!(super::inside(root, "Maps/Level.umap"), Some(root.join("Maps").join("Level.umap")));
+        assert_eq!(super::plain_parts("Maps/Level.umap"), Some(vec!["Maps", "Level.umap"]));
         for bad in ["../x", "Maps/../../x", "C:/x", "a\\..\\b", "", "a//b", "./x"] {
-            assert_eq!(super::inside(root, bad), None, "{bad}");
+            assert_eq!(super::plain_parts(bad), None, "{bad}");
         }
+    }
+
+    /// The folder call with the test pak, into `out`.
+    #[cfg(unix)]
+    fn take_content(out: &std::path::Path) -> serde_json::Value {
+        let e = Engine::new(crate::testing::session());
+        let p = craft_anything_testkit::temp_file("Game-Windows.pak", &pak());
+        e.call("game_pak_extract", json!({"path": p, "file": "game/content/", "output": out}), CallOptions::new(Caller::Mcp)).unwrap().to_json()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_under_the_folder_is_refused_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(outside.path(), out.join("Maps")).unwrap();
+        let v = take_content(&out);
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused"].as_u64(), r["refused_by_reason"]["link"].as_u64()), (Some(0), Some(2), Some(2)), "{v}");
+        assert!(r["refused_examples"][0].as_str().unwrap().contains("is a link"), "{v}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0, "nothing is written through the link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_a_link_is_followed_once_and_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::os::unix::fs::symlink(real.path(), &out).unwrap();
+        // A link inside the real folder still can't take a file out.
+        std::fs::create_dir(real.path().join("Maps")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("x"), real.path().join("Maps").join("Level.uexp")).unwrap();
+        let v = take_content(&out);
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["link"].as_u64()), (Some(1), Some(1)), "{v}");
+        assert_eq!(std::fs::read(real.path().join("Maps").join("Level.umap")).unwrap(), b"level bytes");
+        assert_eq!(r["output"].as_str(), out.to_str(), "the folder as it was named");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_where_a_folder_goes_is_refused_and_the_rest_continue() {
+        let e = Engine::new(crate::testing::session());
+        let p = craft_anything_testkit::temp_file("Game-Windows.pak", &pak());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("Content"), b"a file").unwrap();
+        let v = e.call("game_pak_extract", json!({"path": p, "file": "game/", "output": out}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["not_a_folder"].as_u64()), (Some(0), Some(2)), "{v}");
+        assert_eq!(std::fs::read(out.join("Content")).unwrap(), b"a file");
+        // The folder is reported as it was named, not as `\\?\C:\…`.
+        assert_eq!(r["output"].as_str(), out.to_str());
+        let example = r["refused_examples"][0].as_str().unwrap();
+        assert!(example.contains(&out.join("Content").display().to_string()) && !example.contains(r"\\?\"), "{example}");
     }
 }

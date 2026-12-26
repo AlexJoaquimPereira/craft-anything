@@ -1,5 +1,5 @@
-//! First run: Welcome → Who builds (and answers) → Purpose → Done. Four short screens, all
-//! skippable. Making something needs a builder, so that's what the AI step sets up first.
+//! First run: Welcome → Who builds (and answers) → Limits → Purpose → Done. Five short screens,
+//! all skippable. Making something needs a builder, so that's what the AI step sets up first.
 
 use crate::i18n::tr;
 use crate::state::FirstRunStep;
@@ -35,6 +35,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 match step {
                     FirstRunStep::Welcome => welcome(app, ui),
                     FirstRunStep::Brain => brain(app, ui),
+                    FirstRunStep::Limits => limits(app, ui),
                     FirstRunStep::Purpose => purpose(app, ui, width),
                     FirstRunStep::Done => done(app, ui),
                 }
@@ -53,8 +54,9 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     let row = footer.shrink2(egui::vec2(theme::space::LG.min(footer.width() / 4.0), theme::space::XS.min(footer.height() / 2.0)));
     let (mut progress_left, mut progress_right) = (row.left(), row.right());
     let navigation = match step {
-        FirstRunStep::Brain => Some((FirstRunStep::Welcome, FirstRunStep::Purpose)),
-        FirstRunStep::Purpose => Some((FirstRunStep::Brain, FirstRunStep::Done)),
+        FirstRunStep::Brain => Some((FirstRunStep::Welcome, FirstRunStep::Limits)),
+        FirstRunStep::Limits => Some((FirstRunStep::Brain, FirstRunStep::Purpose)),
+        FirstRunStep::Purpose => Some((FirstRunStep::Limits, FirstRunStep::Done)),
         FirstRunStep::Welcome | FirstRunStep::Done => None,
     };
     if let Some((prev, next)) = navigation {
@@ -73,8 +75,8 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     }
 
     // The progress pips and label use only the space left by the fixed buttons.
-    let names = ["Welcome", "AI", "Purpose", "Ready"];
-    let label = format!("{:02} / 04   {}", step.index() + 1, tr(names[step.index()]));
+    let names = ["Welcome", "AI", "Limits", "Purpose", "Ready"];
+    let label = format!("{:02} / {:02}   {}", step.index() + 1, names.len(), tr(names[step.index()]));
     let galley = widgets::label_galley(ui, &label, theme::LABEL, t.text_dim);
     let fits = |width: f32| row.center().x - width / 2.0 >= progress_left && row.center().x + width / 2.0 <= progress_right;
     if !fits(galley.size().x) {
@@ -96,7 +98,7 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     let rect = egui::Rect::from_center_size(center, galley.size());
     ui.painter().galley_with_override_text_color(rect.min, galley, t.text_dim);
     ui.interact(rect, ui.make_persistent_id("first-run-progress"), egui::Sense::hover())
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
 }
 
 fn welcome(app: &mut CraftApp, ui: &mut Ui) {
@@ -238,10 +240,91 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::MD);
     let none_on = app.state.backend.is_none();
     let r = option_row(ui, "circle-stop", "No AI for now", "The built-in engines still show you everything they find.", none_on);
+    // No AI, so no builds to limit: Limits is skipped and keeps the Settings defaults.
     if r.clicked() {
         app.choose_backend(None);
         app.state.first_run = FirstRunStep::Purpose;
     }
+}
+
+/// The builds' limits, stored as the Settings defaults (Settings → Builds has the same two rows).
+/// The spending limit counts only builds billed to an API key, so it is offered only for such a
+/// builder, or a coding agent that may use one (then checked between its turns, as the step says);
+/// for another the step says its builds aren't counted, never that a limit holds them.
+fn limits(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    header(ui, "Limits on builds", "They keep a builder's work in bounds. Change them any time in Settings → Builds.");
+    let builder = app.default_builder_config().cloned();
+    let mut changed = false;
+    widgets::card(&t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            let b = &mut app.settings.build;
+            crate::settings_ui::row(
+                ui,
+                "Command time limit",
+                "The longest one of the builder's commands may run. A command that asks for no limit stops after 20 minutes, or at this limit if it is lower; it may ask for up to this.",
+                |ui| {
+                    let minutes = format!(" {}", tr("min"));
+                    changed |= crate::settings_ui::number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
+                },
+            );
+            if let Some(note) = builder.as_ref().and_then(crate::project::command_limit_note) {
+                limit_note(ui, note);
+            }
+            let billing = builder.as_ref().map(craft_anything_ai::billing_of);
+            match builder.as_ref() {
+                Some(c) if matches!(billing, Some(craft_anything_ai::Billing::ApiKey | craft_anything_ai::Billing::AgentSignIn)) => {
+                    crate::settings_ui::row(
+                        ui,
+                        "Spending limit for new projects",
+                        "A build stops and asks once API keys were billed this much for it. Each project keeps its own once created.",
+                        |ui| {
+                            let mut on = b.spending_limit_usd.is_some();
+                            if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
+                                b.spending_limit_usd = on.then_some(craft_anything_engine::workspace::BUILD_BUDGET_USD);
+                                changed = true;
+                            }
+                            match &mut b.spending_limit_usd {
+                                Some(v) => changed |= crate::settings_ui::number(ui, v, 0.0..=10_000.0, "$", ""),
+                                None => {
+                                    ui.label(RichText::new(tr("No limit")).color(t.text_dim));
+                                }
+                            }
+                        },
+                    );
+                    // A coding agent counts only when it uses a key, and is checked between its turns (R5.3).
+                    if billing == Some(craft_anything_ai::Billing::AgentSignIn) {
+                        limit_note(
+                            ui,
+                            crate::i18n::trf(
+                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
+                                &[("builder", &c.name)],
+                            ),
+                        );
+                    }
+                }
+                Some(c) => limit_note(
+                    ui,
+                    crate::i18n::trf(
+                        "Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.",
+                        &[("builder", &c.name)],
+                    ),
+                ),
+                None => {}
+            }
+        });
+    });
+    if changed {
+        app.settings_changed();
+    }
+}
+
+/// A sentence about a limit, under its row.
+fn limit_note(ui: &mut Ui, words: String) {
+    let t = Tokens::get(ui.ctx());
+    ui.add(egui::Label::new(RichText::new(words).color(t.text_dim).size(theme::SMALL)).wrap());
+    ui.add_space(theme::space::MD);
 }
 
 fn kind_icon(k: BackendKind) -> &'static str {
@@ -283,7 +366,8 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
                 app.choose_backend(Some(name.clone()));
             }
         } else if !d.needs_key && widgets::primary(&mut row, "Use this").clicked() {
-            app.add_backend(d.suggestion.clone(), None);
+            let config = crate::settings_ui::card_config(app, d);
+            app.add_backend(config, None);
         }
 
         let left = row.available_rect_before_wrap();
@@ -296,8 +380,9 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
         #[cfg(test)]
         lead.ctx().data_mut(|data| data.insert_temp(provider_icon_rect_id(&name), icon));
         lead.vertical(|ui| {
+            let reason = crate::detect_tabs::reason_words(d);
             ui.add(egui::Label::new(theme::heading(&name, theme::CARD)).truncate());
-            ui.add(egui::Label::new(RichText::new(&d.reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(d.reason.as_str());
+            ui.add(egui::Label::new(RichText::new(&reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(reason);
         });
         // Hosted API providers accept a pasted key even when the environment already has one, so a
         // different key can be stored without editing environment variables (#1358).
@@ -324,7 +409,7 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
 
 #[cfg(test)]
 fn provider_icon_rect_id(name: &str) -> egui::Id {
-    egui::Id::new(("first-run-provider-icon", name))
+    egui::Id::unique(("first-run-provider-icon", name))
 }
 
 fn option_row(ui: &mut Ui, icon: &str, title: &str, sub: &str, on: bool) -> egui::Response {
@@ -344,7 +429,7 @@ fn option_row(ui: &mut Ui, icon: &str, title: &str, sub: &str, on: bool) -> egui
         icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(20.0)), "check", theme::icon::LG, t.accent);
     }
     widgets::focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(title)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(title)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -437,6 +522,7 @@ mod tests {
             },
             reason: reason.clone(),
             needs_key: false,
+            reason_parts: None,
         };
         let mut app = crate::demo::app(crate::demo::engine(Mode::Beginner, true));
         app.state.first_run = step;
@@ -485,13 +571,48 @@ mod tests {
         h.run_steps(1);
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
-        assert!(matches!(h.state().state.first_run, FirstRunStep::Purpose));
+        assert!(matches!(h.state().state.first_run, FirstRunStep::Limits));
         assert_eq!(h.get_by_label("Continue").rect(), next);
         h.get_by_label("Back").focus();
         h.run_steps(1);
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
         assert!(matches!(h.state().state.first_run, FirstRunStep::Brain));
+    }
+
+    /// Only builds billed to an API key count against a spending limit, so Limits offers one only
+    /// for such a builder or a coding agent that may use one (saying one of its turns may go over),
+    /// says the others' builds aren't counted, and follows a builder changed after the step was visited.
+    #[test]
+    fn limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key() {
+        let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
+        let builder = |kind, base_url: Option<&str>| BackendConfig {
+            name: "Fixture builder".to_owned(),
+            kind,
+            model: "fixture-model".to_owned(),
+            base_url: base_url.map(str::to_owned),
+            ssh_host: None,
+            enabled: true,
+        };
+        let local = Some("http://127.0.0.1:11434/v1");
+        for (config, keyed) in [
+            (builder(BackendKind::AgentCli, None), true),
+            (builder(BackendKind::Anthropic, None), true),
+            (builder(BackendKind::OpenaiCompatible, local), false),
+        ] {
+            let kind = config.kind;
+            let app = h.state_mut();
+            app.detected = Some(Vec::new());
+            app.backends = vec![config];
+            h.run_steps(3);
+            assert!(h.query_all_by_label("Command time limit").next().is_some(), "{kind:?}: the command limit is always asked");
+            let offered = h.query_all_by_label("Spending limit for new projects").next().is_some();
+            let not_counted = h.query_by_label_contains("aren't counted against a spending limit").is_some();
+            assert_eq!(offered, keyed, "{kind:?}");
+            assert_eq!(not_counted, !keyed, "{kind:?}: a builder with no spending limit is told so, never shown one");
+            let may_go_over = h.query_by_label_contains("one turn may go over").is_some();
+            assert_eq!(may_go_over, kind == BackendKind::AgentCli, "{kind:?}: only an agent checked between its turns says so");
+        }
     }
 
     #[test]
@@ -541,6 +662,7 @@ mod tests {
             suggestion: BackendConfig { name: name.to_owned(), kind, model: "fixture-model".to_owned(), base_url: None, ssh_host: None, enabled: true },
             reason: synthetic_reason(),
             needs_key,
+            reason_parts: None,
         };
         for (size, scale) in [(egui::vec2(2048.0, 1300.0), 1.0), (egui::vec2(520.0, 720.0), 1.5)] {
             let mut h = guide(FirstRunStep::Brain, size, scale);

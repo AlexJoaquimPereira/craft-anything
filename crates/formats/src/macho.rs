@@ -2,9 +2,11 @@
 //! symbol table, function starts, mitigations, and Objective-C metadata (classes, methods,
 //! categories, protocols).
 
-use crate::binary::{Binary, ImportSlot};
+use crate::binary::{Binary, Import, ImportSlot, MAX_IMPORTS};
 use crate::bytes::Reader;
 use crate::{FormatError, hex_addr};
+use object::macho;
+use object::read::macho::{MachHeader, MachOFile, Nlist};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -48,6 +50,69 @@ struct MSegment {
     filesize: u64,
 }
 
+/// Whether a load command links a library. Library ordinals count these, in file order.
+fn links_library(cmd: u32) -> bool {
+    matches!(cmd, 0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023)
+}
+
+/// The library a symbol's ordinal stands for, in a file whose symbols name their library
+/// (`MH_TWOLEVEL`). 0 is the file itself, 0xff the main program, and 0xfe every library, unless the
+/// file links so many that it is one of them.
+fn library_at(libraries: &[Option<String>], two_level: bool, ordinal: usize) -> Option<String> {
+    if two_level && (1..0xff).contains(&ordinal) { libraries.get(ordinal - 1).cloned().flatten() } else { None }
+}
+
+/// Add the undefined symbols as imports. A library that can't be told costs only that detail:
+/// a symbol that is looked up while the program runs is an import all the same.
+pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut Binary) {
+    let endian = file.endian();
+    let mut libraries = Vec::new();
+    let damaged = match file.macho_load_commands() {
+        Ok(mut commands) => loop {
+            let command = match commands.next() {
+                Ok(Some(command)) => command,
+                end => break end.is_err(),
+            };
+            if links_library(command.cmd()) {
+                // The name comes after the command's own 24 bytes.
+                let name = command.dylib().ok().flatten().map(|d| d.dylib.name).filter(|name| name.offset.get(endian) >= 24);
+                let name = name.and_then(|name| command.string(endian, name).ok());
+                libraries.push(name.map(|n| String::from_utf8_lossy(n).into_owned()));
+            }
+        },
+        Err(_) => true,
+    };
+    if damaged {
+        b.warnings.push("imports: the load commands are damaged, so symbols and libraries may be missing".into());
+    }
+    let two_level = file.macho_header().flags(endian) & macho::MH_TWOLEVEL != 0;
+    // In an object file, one with a value (its size) is a variable of that file without a place yet.
+    let object_file = file.macho_header().filetype(endian) == macho::MH_OBJECT;
+    let table = file.macho_symbol_table();
+    let mut unnamed = 0usize;
+    let mut undefined = table.iter().filter(|s| {
+        !s.is_stab()
+            && s.n_type() & macho::N_EXT != 0
+            && matches!(s.n_type() & macho::N_TYPE, macho::N_UNDF | macho::N_PBUD)
+            && !(object_file && Into::<u64>::into(s.n_value(endian)) != 0)
+    });
+    for symbol in undefined.by_ref().take(MAX_IMPORTS) {
+        let Ok(name) = symbol.name(endian, table.strings()) else {
+            unnamed += 1;
+            continue;
+        };
+        let ordinal = usize::from(symbol.n_desc(endian) >> 8);
+        let library = library_at(&libraries, two_level, ordinal);
+        b.imports.push(Import { name: String::from_utf8_lossy(name).into_owned(), library, ordinal: None, slot: None });
+    }
+    if undefined.next().is_some() {
+        b.warnings.push(format!("imports: there are more than {MAX_IMPORTS}; the list stops there"));
+    }
+    if unnamed > 0 {
+        b.warnings.push(format!("imports: the names of {unnamed} symbol(s) can't be read, so they aren't listed"));
+    }
+}
+
 /// Add Mach-O facts. `data` is the (thin) slice.
 pub fn enrich(data: &[u8], b: &mut Binary) {
     let r = Reader::new(data);
@@ -75,6 +140,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
     let mut entryoff = None;
     let mut thread_pc = None;
     let mut fstarts = None;
+    let mut trie = None;
     let mut cmds_json = Vec::new();
     // Preserve each dependency's ordinal even when its load command has no usable path.
     let mut dylib_ordinals = Vec::new();
@@ -100,7 +166,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             cmds_json.push(json!({"cmd": load_command_name(cmd), "size": size}));
         }
         let minimum = load_command_min_size(cmd);
-        let is_dylib = matches!(cmd, 0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023);
+        let is_dylib = links_library(cmd);
         if size < minimum {
             if is_dylib {
                 dylib_ordinals.push(None);
@@ -192,11 +258,13 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 b.info.insert("platform".into(), if cmd == 0x24 { "macos" } else { "ios" }.into());
                 b.info.insert("min_os".into(), nibble_version(r.u32_le(pos + 8).unwrap_or(0)));
             }
+            0x8000_0033 => trie = Some((r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0))),
             0x8000_0034 => {
                 b.info.insert("fixups".into(), "chained fixups".into());
             }
             0x22 | 0x8000_0022 => {
                 b.info.insert("fixups".into(), "dyld info (rebase/bind opcodes)".into());
+                trie = trie.or(Some((r.u32_le(pos + 40).unwrap_or(0), r.u32_le(pos + 44).unwrap_or(0))));
             }
             _ => {}
         }
@@ -234,6 +302,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 break;
             };
             if delta == 0 {
+                b.function_starts_complete = true;
                 break;
             }
             let Some(next) = addr.checked_add(delta) else {
@@ -244,6 +313,9 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             b.function_starts.push(addr);
             o += n;
         }
+    }
+    if let Some((off, size)) = trie.filter(|&(_, size)| size > 0) {
+        crate::macho_exports::read(data, off as usize, size as usize, &dylib_ordinals, b);
     }
     // Stubs and pointer slots from the indirect symbol table.
     if let (Some((symoff, nsyms, stroff, strsize)), Some((indoff, nind))) = (symtab, indirect) {
@@ -287,8 +359,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                     continue;
                 }
                 let Some((name, desc)) = sym_name(sym) else { continue };
-                let ord = usize::from(desc >> 8);
-                let library = if ord > 0 && ord < 0xfe { dylib_ordinals.get(ord - 1).cloned().flatten() } else { None };
+                let library = library_at(&dylib_ordinals, header_flags & macho::MH_TWOLEVEL != 0, usize::from(desc >> 8));
                 b.import_slots.push(ImportSlot { addr: s.addr.wrapping_add(i as u64 * entsize), name, library, kind });
             }
         }
@@ -390,8 +461,28 @@ fn cstr_at(data: &[u8], b: &Binary, va: u64) -> Option<String> {
     Some(String::from_utf8_lossy(bytes.get(..end)?).into_owned())
 }
 
-fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
+pub(crate) fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
     b.read_ptr(data, va).and_then(|raw| decode_ptr(b, raw))
+}
+
+/// The selector that a slot in `__objc_selrefs` holds: where its text is, and the text.
+pub fn objc_selector(data: &[u8], b: &Binary, slot: u64) -> Option<(u64, String)> {
+    let refs = b.section_at(slot).filter(|s| s.name == "__objc_selrefs")?;
+    if !(slot - refs.addr).is_multiple_of(8) {
+        return None;
+    }
+    let word = b.read_ptr(data, slot)?;
+    // A selector is never imported or signed: the top bit marks both, and on arm64e the one below
+    // it marks an import. Elsewhere that one belongs to the way to the next pointer.
+    let header = Reader::new(data.get(usize::try_from(b.slice_offset).ok()?..)?);
+    let arm64e = b.arch == crate::binary::Arch::Aarch64 && header.u32_le(8)? & 0xff_ffff == 2;
+    if word >> if arm64e { 62 } else { 63 } != 0 {
+        return None;
+    }
+    let at = decode_ptr(b, word)?;
+    let text = std::ffi::CStr::from_bytes_until_nul(b.read(data, at, 1024)?).ok()?.to_str().ok()?;
+    let readable = !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace());
+    readable.then(|| (at, text.into()))
 }
 
 fn method_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut Vec<ObjcMethod>) {

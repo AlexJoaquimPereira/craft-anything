@@ -38,6 +38,8 @@ pub struct RunSet {
     starter: Starter,
     /// A [`keep_queue_moving`] thread is looking after the queue.
     watched: bool,
+    /// No run starts: each one queues, see [`RunSet::set_held`].
+    held: bool,
 }
 
 impl std::fmt::Debug for RunSet {
@@ -49,7 +51,7 @@ impl std::fmt::Debug for RunSet {
 impl RunSet {
     /// At most `limit` runs work at once (at least one).
     pub fn new(limit: usize) -> RunSet {
-        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false }
+        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false, held: false }
     }
 
     /// Start runs another way (a fork's runner, or a test's).
@@ -67,6 +69,14 @@ impl RunSet {
         self.limit
     }
 
+    /// While held, no run starts: [`RunSet::start`] queues each one and [`RunSet::poll`] starts
+    /// none from the queue. The app holds runs while an update installs, because the update
+    /// closes the app. A queued run is saved as any queued run is, and starts once runs are no
+    /// longer held.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+
     /// Start a run on `ws`, or queue it when `limit` are already working. A project that is
     /// working or queued is refused.
     pub fn start(&mut self, hub: &AiHub, mut ws: Workspace, mut opts: RunOptions) -> Result<Started, ToolError> {
@@ -75,11 +85,15 @@ impl RunSet {
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
         }
+        // A new attempt must not show the previous run's Try again line, even when it is queued or
+        // refused before a builder turn. The same reset is in a direct `RebuildRun::start`, and a
+        // failed reset refuses the attempt instead of leaving the old line saved.
+        clear_last_run(&ws.root)?;
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
-        if self.active() < self.limit && self.queue.is_empty() {
+        if !self.held && self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;
             queued_request::finished(&ws, saved.as_ref());
@@ -102,7 +116,7 @@ impl RunSet {
         for (root, run) in &mut self.runs {
             out.extend(run.poll().into_iter().map(|e| (root.clone(), e)));
         }
-        while self.active() < self.limit {
+        while !self.held && self.active() < self.limit {
             let Some((ws, opts)) = self.queue.pop_front() else { break };
             // The project as it is now (its Builder may have been changed while it waited), the copy
             // `RebuildRun::start` reads too.
@@ -160,6 +174,17 @@ impl RunSet {
     /// Working or waiting.
     pub fn is_busy(&self, root: &Path) -> bool {
         self.is_running(root) || self.position(root).is_some()
+    }
+
+    /// Have the project's next builder turn start a new conversation (#2436). Refused while it's
+    /// working or waiting: a running turn keeps its conversation, and a queued run was set up
+    /// from the project as it was.
+    pub fn start_fresh_conversation(&self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if self.is_busy(&ws.root) {
+            return Err(ToolError::new(ErrorCode::BadInput, "This project is building, so its builder's conversation can't be changed now.")
+                .with_remediation("Pause the build (or wait until it finishes), then ask for a new conversation."));
+        }
+        ws.start_fresh_conversation()
     }
 
     /// How many are working.
@@ -247,6 +272,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
 mod tests {
     use super::*;
     use crate::rebuild::StandIns;
+    use craft_anything_engine::workspace::RunUsage;
 
     /// A hub whose Builder is an agent app, so queued runs pass the up-front check.
     fn hub() -> AiHub {
@@ -300,11 +326,30 @@ mod tests {
         }
     }
 
+    /// A failed reset of the previous Try again line refuses the start before the starter runs.
+    #[test]
+    fn a_failed_last_run_reset_refuses_the_start() {
+        use craft_anything_engine::workspace::{RunUsage, USAGE_FILE, USAGE_VERSION};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let future = ProjectUsage { version: USAGE_VERSION + 1, last_run: Some(RunUsage::default()), ..ProjectUsage::default() };
+        std::fs::write(ws.root.join(USAGE_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(Box::new(|_, _, _| panic!("the starter must not run")));
+        let error = set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err();
+        assert!(error.message.contains("newer Craft Anything"), "{error:?}");
+        assert_eq!((set.active(), set.position(&ws.root)), (0, None), "nothing started or queued");
+        let direct = RebuildRun::start(&hub, ws, RunOptions::default());
+        assert!(matches!(direct, Err(e) if e.message.contains("newer Craft Anything")), "a direct start is refused too");
+    }
+
     #[test]
     fn a_queued_request_is_not_accepted_when_it_cannot_be_saved() {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        std::fs::remove_dir_all(b.inbox_dir()).unwrap();
         std::fs::write(b.inbox_dir(), b"not a folder").unwrap();
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
@@ -452,6 +497,43 @@ mod tests {
         assert_eq!(saved.manifest.status, Status::Stopped);
     }
 
+    /// A refused start and an accepted one both clear the previous run's Try again line.
+    #[test]
+    fn a_new_attempt_clears_the_previous_runs_usage_line() {
+        let d = tempfile::tempdir().unwrap();
+        let refused = Workspace::create(d.path(), "Refused", "A game", TargetRef::None).unwrap();
+        let accepted = Workspace::create(d.path(), "Accepted", "A game", TargetRef::None).unwrap();
+        let previous = || {
+            let mut run = RunUsage::default();
+            run.add_turn(10, 5, false, Some(0.4), false);
+            run
+        };
+        ProjectUsage::update(&refused.root, |u| u.last_run = Some(previous())).unwrap();
+        ProjectUsage::update(&accepted.root, |u| u.last_run = Some(previous())).unwrap();
+
+        let hub = hub();
+        let mut no_builder = RunSet::new(1).with_starter(Box::new(|_, _, _| Err(ToolError::invalid("no builder"))));
+        assert!(no_builder.start(&hub, refused.clone(), RunOptions::default()).is_err());
+        assert!(ProjectUsage::read(&refused.root).known().unwrap().last_run.is_none(), "a refused attempt doesn't show the last run's line");
+
+        let fake = StandIns::new();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, accepted.clone(), RunOptions::default()).unwrap();
+        assert!(ProjectUsage::read(&accepted.root).known().unwrap().last_run.is_none(), "an accepted run starts its own tally");
+        set.stop_all();
+
+        let unreadable = Workspace::create(d.path(), "Unreadable", "A game", TargetRef::None).unwrap();
+        std::fs::write(unreadable.root.join(craft_anything_engine::workspace::USAGE_FILE), b"not json").unwrap();
+        let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
+        set.start(&hub, unreadable.clone(), RunOptions::default()).unwrap();
+        assert_eq!(
+            std::fs::read(unreadable.root.join(craft_anything_engine::workspace::USAGE_FILE)).unwrap(),
+            b"not json",
+            "an unreadable record is left alone"
+        );
+        set.stop_all();
+    }
+
     #[test]
     fn pausing_a_queued_request_keeps_it_for_manual_continue() {
         let d = tempfile::tempdir().unwrap();
@@ -519,6 +601,31 @@ mod tests {
         assert_eq!(set.start(&hub, e.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 2 });
         set.poll(&hub);
         assert_eq!(fake.started(), [a.root.clone(), c.root.clone()], "C goes first");
+        set.stop_all();
+    }
+
+    /// #2436: a new builder conversation can't be asked for while the project builds or waits to,
+    /// and nothing is saved; once its run is done, it can.
+    #[test]
+    fn a_new_builder_conversation_is_refused_while_the_project_builds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
+        let mut b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        for ws in [&mut a, &mut b] {
+            let e = set.start_fresh_conversation(ws).unwrap_err();
+            assert!(e.message.contains("is building"), "{e:?}");
+            assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "nothing saved for {}", ws.manifest.name);
+        }
+        fake.finish(&a.root);
+        set.poll(&hub);
+        assert!(!set.is_busy(&a.root));
+        set.start_fresh_conversation(&mut a).unwrap();
+        assert!(Workspace::open(&a.root).unwrap().manifest.fresh_conversation);
         set.stop_all();
     }
 

@@ -5,6 +5,7 @@
 use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
 use crate::image::Image;
 use crate::program::{Function, Program};
+use crate::pseudo::rbp_is_a_variable;
 use craft_anything_formats::{Format, hex_addr};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +92,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     let mut complete_blocks = Vec::new();
+    let mut it = crate::decode::ItBlock::default();
     for b in &f.blocks {
         if remaining == 0 {
             out.truncated = true;
@@ -107,6 +109,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             if mode == Mode::A64 {
                 consts.apply(&mut i);
+            }
+            if mode == Mode::T32 {
+                it.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
@@ -133,6 +138,8 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         complete_blocks.push(complete);
         blocks.push(v);
     }
+    let rbp_is_a_variable = rbp_is_a_variable(mode, &blocks);
+    let ignored = |r: &str| ignored(mode, r) && !(r == "rbp" && rbp_is_a_variable);
     // Nodes: parameters, then the instructions already charged above.
     let mut node_of: BTreeMap<u64, usize> = BTreeMap::new();
     for v in &blocks {
@@ -144,7 +151,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                 kind: "instruction",
                 addr: Some(i.addr),
                 text: i.text(),
-                defines: i.writes.iter().filter(|w| !ignored(mode, w)).cloned().collect(),
+                defines: i.writes.iter().filter(|w| !ignored(w)).cloned().collect(),
             });
         }
     }
@@ -174,14 +181,28 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     }
     let noreturn_calls: BTreeSet<u64> =
         f.calls.iter().filter(|call| node_of.contains_key(&call.site) && prog.call_is_noreturn(call)).map(|call| call.site).collect();
+    // An instruction the decoder doesn't know may write any register that is read anywhere.
+    let unknown: BTreeSet<usize> = blocks.iter().flatten().filter(|i| i.kind == Kind::Undecoded).filter_map(|i| node_of.get(&i.addr).copied()).collect();
+    let read: BTreeSet<&String> = blocks.iter().flatten().flat_map(|i| &i.reads).filter(|r| !self::ignored(mode, r)).collect();
     let record_writes = |cur: &mut Defs, i: &Insn, id: usize| {
+        if unknown.contains(&id) {
+            for r in &read {
+                let definitions = cur.entry((*r).clone()).or_default();
+                // The last one stands for those before it.
+                definitions.retain(|d| !unknown.contains(d));
+                definitions.insert(id);
+            }
+            return;
+        }
         let conditional_call = i.cond.is_some() && matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-        if conditional_call && noreturn_calls.contains(&i.addr) {
-            // Only the skipped path continues; a non-returning call supplies no later value.
+        let leaves = i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. });
+        if leaves || conditional_call && noreturn_calls.contains(&i.addr) {
+            // Only the skipped path continues; a return, a jump or a non-returning call supplies no
+            // later value.
             return;
         }
         for w in &i.writes {
-            if !ignored(mode, w) {
+            if !ignored(w) {
                 let definitions = cur.entry(w.clone()).or_default();
                 // A skipped call keeps the earlier value; an unconditional write replaces it.
                 if !conditional_call {
@@ -216,6 +237,11 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                     }
                 }
             }
+            // Where paths meet, one unknown instruction stands for all of them too.
+            for ds in inp.values_mut().filter(|_| !unknown.is_empty()) {
+                let last = ds.iter().rev().find(|d| unknown.contains(d)).copied();
+                ds.retain(|d| Some(*d) == last || !unknown.contains(d));
+            }
             let o = transfer(&inp, blocks.get(b).map(Vec::as_slice).unwrap_or(&[]));
             if outs.get(b) != Some(&o) {
                 if let Some(x) = outs.get_mut(b) {
@@ -238,7 +264,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         for i in v {
             let Some(&me) = node_of.get(&i.addr) else { continue };
             for r in &i.reads {
-                if ignored(mode, r) {
+                if ignored(r) {
                     continue;
                 }
                 for &d in cur.get(r).map(|s| s.iter().copied().collect::<Vec<_>>()).unwrap_or_default().iter() {
@@ -257,12 +283,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             let is_store = matches!(i.kind, Kind::Store | Kind::StorePair) || (i.mode_writes_memory());
             if is_store && out.effects.len() < 4096 {
-                out.effects.push(Effect {
-                    addr: i.addr,
-                    kind: "store",
-                    text: i.text(),
-                    inputs: i.reads.iter().filter(|r| !ignored(mode, r)).cloned().collect(),
-                });
+                out.effects.push(Effect { addr: i.addr, kind: "store", text: i.text(), inputs: i.reads.iter().filter(|r| !ignored(r)).cloned().collect() });
             }
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) && out.effects.len() < 4096 {
                 let name = match i.flow {
@@ -272,7 +293,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                 };
                 let inputs = args
                     .iter()
-                    .filter(|r| cur.get(**r).is_some_and(|s| s.iter().any(|d| !param_node.values().any(|p| p == d))))
+                    .filter(|r| cur.get(**r).is_some_and(|s| s.iter().any(|d| !unknown.contains(d) && !param_node.values().any(|p| p == d))))
                     .map(|r| (*r).to_string())
                     .collect();
                 out.effects.push(Effect { addr: i.addr, kind: "call", text: name, inputs });
@@ -331,6 +352,17 @@ mod tests {
         }
     }
 
+    /// Built without frame pointers, a function keeps values in `rbp`.
+    #[test]
+    fn a_value_kept_in_rbp_reaches_its_use_unless_rbp_is_the_frame_pointer() {
+        // push rbp; mov rbp, rdi (then rsp); mov rax, rbp; pop rbp; ret
+        for (source, tracked) in [(0xfd, true), (0xe5, false)] {
+            let flow = raw_flow(vec![0x55, 0x48, 0x89, source, 0x48, 0x89, 0xe8, 0x5d, 0xc3], craft_anything_formats::Arch::X86_64, false);
+            let at = |addr| flow.nodes.iter().find(|n| n.addr == Some(addr)).unwrap().id;
+            assert_eq!(flow.edges.iter().any(|e| e.from == at(0x1001) && e.to == at(0x1004) && e.register == "rbp"), tracked, "{flow:?}");
+        }
+    }
+
     #[test]
     fn arm32_leaf_results_reach_the_return() {
         let a32 = [0xe3a00007u32, 0xe12fff1e].into_iter().flat_map(u32::to_le_bytes).collect();
@@ -354,6 +386,17 @@ mod tests {
             let value = flow.nodes.iter().find(|n| n.addr == Some(0x1000)).unwrap();
             let ret = flow.nodes.iter().find(|n| n.addr == Some(ret_addr)).unwrap();
             assert!(flow.edges.iter().any(|e| e.from == value.id && e.to == ret.id && e.register == register), "{flow:?}");
+        }
+    }
+
+    /// A conditional move leaves the earlier value there when its condition fails.
+    #[test]
+    fn the_value_a_conditional_move_may_keep_reaches_the_return() {
+        // mov rax, rdi; test rsi, rsi; cmovne rax, rsi; ret
+        let flow = raw_flow(vec![0x48, 0x89, 0xf8, 0x48, 0x85, 0xf6, 0x48, 0x0f, 0x45, 0xc6, 0xc3], craft_anything_formats::Arch::X86_64, false);
+        let at = |addr| flow.nodes.iter().find(|n| n.addr == Some(addr)).unwrap().id;
+        for (from, to) in [(0x1000, 0x1006), (0x1006, 0x100a)] {
+            assert!(flow.edges.iter().any(|e| e.from == at(from) && e.to == at(to) && e.register == "rax"), "{flow:?}");
         }
     }
 

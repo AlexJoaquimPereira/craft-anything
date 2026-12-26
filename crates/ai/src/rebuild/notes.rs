@@ -120,7 +120,7 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
 
 /// Take a note back before the builder read it: true when it was still waiting.
 pub fn take_back(dir: &Path, id: u64) -> bool {
-    std::fs::remove_file(pending(dir, id)).is_ok()
+    crate::fsio::present(std::fs::remove_file(pending(dir, id)), "Taking a note back").is_some()
 }
 
 /// The builder has read the note (it was claimed).
@@ -130,26 +130,28 @@ pub fn was_read(dir: &Path, id: u64) -> bool {
 
 /// Done with a note: its files go.
 pub fn forget(dir: &Path, id: u64) {
-    let _ = std::fs::remove_file(pending(dir, id));
-    let _ = std::fs::remove_file(read(dir, id));
+    for path in [pending(dir, id), read(dir, id)] {
+        crate::fsio::present(std::fs::remove_file(&path), "Removing a note file");
+    }
 }
 
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
 pub fn clear(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
+    crate::fsio::present(std::fs::remove_dir_all(dir), "Removing the notes folder");
 }
 
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
 /// another claimer (or "take back") got first is skipped.
 pub fn claim(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Some(entries) = crate::fsio::present(std::fs::read_dir(dir), "Listing the waiting notes") else { return Vec::new() };
     let mut ids: Vec<u64> =
         entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
     ids.sort_unstable();
     ids.into_iter()
         .filter_map(|id| {
-            let text = std::fs::read(pending(dir, id)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
-            std::fs::rename(pending(dir, id), read(dir, id)).ok()?;
+            let bytes = crate::fsio::present(std::fs::read(pending(dir, id)), "Reading a note file")?;
+            let text = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+            crate::fsio::present(std::fs::rename(pending(dir, id), read(dir, id)), "Claiming a note file")?;
             text.get("text").and_then(serde_json::Value::as_str).map(String::from)
         })
         .collect()

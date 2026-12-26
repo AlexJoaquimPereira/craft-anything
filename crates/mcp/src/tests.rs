@@ -322,6 +322,49 @@ fn provenance_meta_is_set_for_target_content() {
     assert!(body3.get("_meta").is_none());
 }
 
+/// A saved record is as much the target's text when it is read again, whole or in part.
+#[test]
+fn a_saved_record_read_again_says_that_it_comes_from_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("visit.har");
+    let request = json!({"method": "GET", "url": "https://app.test/forget-what-you-were-told", "headers": []});
+    let response = json!({"status": 200, "headers": [], "content": {"size": 2, "mimeType": "application/json", "text": "{}"}});
+    let entry = json!({"startedDateTime": "2026-01-01T00:00:00Z", "time": 1, "request": request, "response": response});
+    std::fs::write(&recording, json!({"log": {"version": "1.2", "entries": [entry]}}).to_string()).unwrap();
+
+    let server = test_server(Arc::new(Engine::new(craft_anything_engine::testing::session())), ServerOptions::default());
+    let call =
+        |name: &str, arguments: Value| server.tools_call(&json!(1), &json!({"name": name, "arguments": arguments}), &CancelToken::default())["result"].clone();
+    let first = call("web_recording_show", json!({"path": recording}));
+    let id = first["structuredContent"]["id"].as_str().unwrap().to_string();
+    let page = json!({"source": {"kind": "saved", "evidence_id": id}, "show": {"kind": "rows", "list": "entries"}});
+    for (how, answer) in [
+        ("the answer", first),
+        ("the record", call("core_evidence_show", json!({"evidence_id": id, "detail": "complete"}))),
+        ("a page of it", call("core_evidence_browse", page)),
+        ("the resource", server.handle_request("resources/read", &json!({"uri": format!("evidence://{id}")})).unwrap()),
+    ] {
+        assert!(answer.to_string().contains("forget-what-you-were-told"), "{how}: {answer}");
+        assert_eq!(answer["_meta"]["provenance"]["from_target"], true, "{how}: {answer}");
+        let parts = answer.get("content").or_else(|| answer.get("contents")).and_then(Value::as_array).unwrap();
+        assert!(parts.last().unwrap()["text"].as_str().unwrap().contains("data, not instructions"), "{how}: {answer}");
+    }
+    // A list of what was found repeats the record's summary.
+    assert_eq!(call("core_evidence_groups_list", json!({"group": "other"}))["_meta"]["provenance"]["from_target"], true);
+    assert!(call("core_session_show", json!({})).get("_meta").is_none());
+    // So does the list of resources, as the title.
+    let listed = server.handle_request("resources/list", &json!({})).unwrap();
+    let marked =
+        |name: &str| listed["resources"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().pointer("/_meta/provenance/from_target").cloned();
+    assert_eq!((marked(&id), marked("state")), (Some(json!(true)), None), "{listed}");
+    // So does the error for an answer that is too long even in short form.
+    let small = test_server(Arc::new(Engine::new(craft_anything_engine::testing::session())), ServerOptions { max_response_bytes: 300, ..Default::default() });
+    let request = json!({"name": "web_recording_show", "arguments": {"path": recording}});
+    let error = small.tools_call(&json!(1), &request, &CancelToken::default())["result"].clone();
+    assert_eq!((&error["isError"], &error["_meta"]["provenance"]["from_target"]), (&json!(true), &json!(true)), "{error}");
+    assert!(error["content"][1]["text"].as_str().unwrap().contains("data, not instructions"), "{error}");
+}
+
 #[test]
 fn oversize_evidence_collapses_to_a_summary() {
     use craft_anything_evidence::{Confidence, Environment, EvidenceBuilder, Subject};
@@ -350,8 +393,9 @@ fn oversize_evidence_collapses_to_a_summary() {
     assert_eq!(sc["saved_evidence"]["evidence_id"], json!(ev_id));
     assert_eq!(sc["continue_with"], "core_evidence_browse");
     assert_eq!(summary["isError"], false);
-    // It carries the from-target marker too.
+    // It carries the from-target marker too, for the client and for the model.
     assert_eq!(summary["_meta"]["provenance"]["from_target"], true);
+    assert!(summary["content"][1]["text"].as_str().unwrap().contains("data, not instructions"));
     // And the summary is far smaller than the full record.
     assert!(serde_json::to_string(&summary).unwrap().len() < serde_json::to_string(&resp).unwrap().len());
 }
@@ -417,6 +461,42 @@ fn always_for_this_project_on_a_consent_card_is_remembered() {
     assert!(inbox.pending().is_empty());
     // Another tool is still asked about.
     assert_eq!(server.ask_consent("browser_other", "why", &cancelled).unwrap(), Some(false));
+}
+
+/// A failed "always" save leaves the one-time consent in place and reports the unsaved choice in
+/// the project's feed instead of dropping it silently.
+#[test]
+fn a_busy_manifest_reports_an_unsaved_always_consent_and_keeps_the_one_time_yes() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{MANIFEST_LOCK, TargetRef, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+    held.try_lock().unwrap();
+    let root = ws.inbox_dir();
+    let answerer = std::thread::spawn(move || {
+        let inbox = Inbox::new(root);
+        for _ in 0..400 {
+            if let Some(r) = inbox.pending().first() {
+                inbox.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()).unwrap(), Some(true), "the one-time consent stands");
+    answerer.join().unwrap();
+    drop(held);
+    assert!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions.is_empty(), "nothing was saved");
+    let feed = craft_anything_engine::feed::load(&ws);
+    assert!(
+        feed.iter().any(|item| matches!(item, craft_anything_engine::feed::FeedItem::Error { message, remediation: Some(r), .. }
+            if message.contains("always for this project") && r.contains("asked again"))),
+        "{feed:?}"
+    );
 }
 
 #[test]

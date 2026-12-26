@@ -59,6 +59,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(w);
+                #[cfg(not(target_arch = "wasm32"))]
+                update_notice(app, ui);
                 crate::make::hero(app, ui, w);
                 ui.add_space(theme::space::XXL);
             });
@@ -66,29 +68,58 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     });
 }
 
+/// One line saying a newer Craft Anything was found, with the way to get it; the person can wave
+/// it away for this session. The buttons sit on their own row, so the words never run under them.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_notice(app: &mut CraftApp, ui: &mut Ui) {
+    let Some(new) = app.updates.offered().map(craft_update::Release::version_label) else { return };
+    let t = Tokens::get(ui.ctx());
+    widgets::card(&t).inner_margin(theme::pad::BAR).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icons::show(ui, "download", 20.0, t.accent);
+            ui.add_space(theme::space::SM);
+            let said = crate::i18n::trf("Craft Anything {new} is available (you have {now}).", &[("new", &new), ("now", crate::updates::VERSION)]);
+            ui.add(egui::Label::new(RichText::new(said).color(t.text)).wrap());
+        });
+        ui.add_space(theme::space::SM);
+        ui.horizontal(|ui| {
+            // The window Help ▸ Check for Updates opens: it installs the release where this
+            // installation can, and links to Releases where it can't.
+            if widgets::primary_icon(ui, Some("download"), "Get it", true).clicked() {
+                app.updates.open();
+            }
+            if widgets::secondary(ui, None, "Later").clicked() {
+                app.updates.later();
+            }
+        });
+    });
+    ui.add_space(theme::space::LG);
+}
+
 /// Friendly modals (coming soon, website, tutorials).
 pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
     let Some(modal) = app.state.modal.clone() else {
         // Closed, however it was: the website field is focused again when it next opens.
         ctx.data_mut(|d| {
-            d.remove::<bool>(egui::Id::new("website-dialog-focused"));
-            d.insert_temp(egui::Id::new("craft-modal-open"), false);
+            d.remove::<bool>(egui::Id::unique("website-dialog-focused"));
+            d.insert_temp(egui::Id::unique("craft-modal-open"), false);
         });
         return;
     };
     // A fresh area per opening: the shared area's size from the last dialog would otherwise cap
     // this one's scroll viewport and clip a row that fits.
-    let was_open = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("craft-modal-open")).unwrap_or(false));
+    let was_open = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("craft-modal-open")).unwrap_or(false));
     let generation = ctx.data_mut(|d| {
-        let mut generation = d.get_temp::<u64>(egui::Id::new("craft-modal-generation")).unwrap_or(0);
+        let mut generation = d.get_temp::<u64>(egui::Id::unique("craft-modal-generation")).unwrap_or(0);
         if !was_open {
             generation = generation.wrapping_add(1);
-            d.insert_temp(egui::Id::new("craft-modal-generation"), generation);
+            d.insert_temp(egui::Id::unique("craft-modal-generation"), generation);
         }
-        d.insert_temp(egui::Id::new("craft-modal-open"), true);
+        d.insert_temp(egui::Id::unique("craft-modal-open"), true);
         generation
     });
-    let modal_id = egui::Id::new(("craft-modal", generation));
+    let modal_id = egui::Id::unique(("craft-modal", generation));
     let t = Tokens::get(ctx);
     let width = modal_width(&modal);
     let max_h = (ctx.content_rect().height() - 2.0 * theme::space::XL - 2.0 * theme::space::LG).max(120.0);
@@ -136,7 +167,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                             );
                             widgets::named(r.clone(), "Website address");
                             // Ready to type into as the dialog opens.
-                            let opened = egui::Id::new("website-dialog-focused");
+                            let opened = egui::Id::unique("website-dialog-focused");
                             if !ui.data(|d| d.get_temp::<bool>(opened).unwrap_or(false)) {
                                 r.request_focus();
                                 ui.data_mut(|d| d.insert_temp(opened, true));
@@ -229,7 +260,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                     }
                 });
             // The layout regression checks the dialog's own viewport, not only the window.
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("craft-modal-clip"), scroll.inner_rect));
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("craft-modal-clip"), scroll.inner_rect));
         });
     if resp.should_close() {
         dismiss(app);

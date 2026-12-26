@@ -3,6 +3,7 @@ name = "craft-anything-formats"
 description = "Pure, standalone file-format parsers for Craft Anything (no workspace dependencies)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

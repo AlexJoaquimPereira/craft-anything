@@ -196,6 +196,86 @@ fn failed_readback_rolls_everything_back() {
     assert!(r.results.iter().any(|x| x.outcome == Outcome::Failed));
 }
 
+/// Turns the fixture's configs into links: to a file, through two links, and to no file yet.
+#[cfg(unix)]
+fn link_configs(home: &Path) -> [(PathBuf, PathBuf); 3] {
+    use std::os::unix::fs::symlink;
+    let dotfiles = home.join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::rename(home.join(".codex/config.toml"), dotfiles.join("codex.toml")).unwrap();
+    symlink(dotfiles.join("codex.toml"), home.join(".codex/config.toml")).unwrap();
+    std::fs::rename(home.join(".claude.json"), dotfiles.join("claude.json")).unwrap();
+    symlink("claude.json", dotfiles.join("claude-link.json")).unwrap();
+    symlink("dotfiles/claude-link.json", home.join(".claude.json")).unwrap();
+    symlink("../dotfiles/cursor.json", home.join(".cursor/mcp.json")).unwrap();
+    [
+        (home.join(".codex/config.toml"), dotfiles.join("codex.toml")),
+        (home.join(".claude.json"), dotfiles.join("claude.json")),
+        (home.join(".cursor/mcp.json"), dotfiles.join("cursor.json")),
+    ]
+}
+
+#[cfg(unix)]
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).unwrap().file_type().is_symlink()
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_and_uninstall_write_through_linked_configs() {
+    let fx = fixture();
+    let links = link_configs(&fx.host.home);
+    let p = plan(&fx.host, &req(&fx, &["claude_code", "cursor", "codex"])).unwrap();
+    let r = apply(&p);
+    assert_eq!(r.status, "configured", "{r:?}");
+    for (link, target) in &links {
+        assert!(is_link(link), "{}", link.display());
+        assert!(read(target).contains("craft-anything"), "{}", target.display());
+    }
+    uninstall(&fx.host);
+    for (link, target) in &links {
+        assert!(is_link(link), "{}", link.display());
+        assert!(!read(target).contains("craft-anything-cli"), "{}", target.display());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_setup_restores_linked_configs_and_keeps_the_links() {
+    let fx = fixture();
+    let links = link_configs(&fx.host.home);
+    let p = plan(&fx.host, &req(&fx, &["claude_code", "cursor", "codex"])).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let bad = |path: &Path, b: &[u8]| -> Result<(), ToolError> {
+        calls.set(calls.get() + 1);
+        if calls.get() == 3 { craft_anything_platform::write_atomic(path, b"[mcp_servers]\n") } else { craft_anything_platform::write_atomic(path, b) }
+    };
+    assert_eq!(apply_with(&p, &bad).status, "failed");
+    for (link, _) in &links {
+        assert!(is_link(link), "{}", link.display());
+    }
+    assert_eq!(read(&links[0].1), CODEX);
+    assert_eq!(read(&links[1].1), CLAUDE);
+    assert!(!links[2].1.exists(), "the file created behind a link is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn two_apps_linked_to_one_config_are_both_set_up() {
+    let fx = fixture();
+    let h = &fx.host.home;
+    let (first, second, shared) = (h.join(".claude.json"), h.join(".cursor/mcp.json"), h.join("shared.json"));
+    std::fs::rename(&first, &shared).unwrap();
+    for link in [&first, &second] {
+        std::os::unix::fs::symlink(&shared, link).unwrap();
+    }
+    let r = apply(&plan(&fx.host, &req(&fx, &["claude_code", "cursor"])).unwrap());
+    assert_eq!(r.status, "configured", "{r:?}");
+    assert!(is_link(&first) && is_link(&second));
+    assert!(read(&shared).contains("craft-anything-cli"));
+    assert_eq!(read(h.join(".cursor/mcp.json.craft-anything.backup")), CLAUDE);
+}
+
 #[test]
 fn file_changed_after_plan_is_refused() {
     let fx = fixture();
@@ -227,6 +307,102 @@ fn foreign_entry_with_our_name_is_replaced_but_not_uninstalled() {
     assert_eq!(uninstall(&fx.host).status, "nothing_to_remove");
     let p = plan(&fx.host, &req(&fx, &["cursor"])).unwrap();
     assert!(p.actions[0].reason.as_deref().unwrap_or_default().contains("replaced"));
+}
+
+/// The arguments a person added after `mcp` outlive a new program path, whatever the app's file
+/// format or entry shape, and aren't what makes an entry out of date. Losing `--restricted` would
+/// turn the tools that act on the machine back on.
+#[test]
+fn setup_and_doctor_keep_the_arguments_added_after_mcp() {
+    let fx = fixture();
+    std::fs::create_dir_all(fx.host.home.join(".config/opencode")).unwrap(); // its command is one array
+    let ids = ["claude_code", "codex", "hermes", "opencode"];
+    let ours: Vec<Client> = clients(&fx.host).into_iter().filter(|c| ids.contains(&c.id)).collect();
+    assert_eq!(ours.len(), ids.len());
+    let added = ["mcp", "--restricted", "--inbox", "/in box"].map(String::from);
+    let old: Vec<String> = [vec!["/old/craft-anything-cli".to_string()], added.to_vec()].concat();
+    for c in &ours {
+        let text = std::fs::read_to_string(&c.config).unwrap_or_default();
+        std::fs::write(&c.config, config::set_entry(c, &text, &c.desired_entry(&old)).unwrap()).unwrap();
+    }
+
+    let p = plan(&fx.host, &req(&fx, &ids)).unwrap();
+    assert_eq!(p.actions.iter().filter(|a| a.action == ActionKind::Update).count(), ids.len(), "the program moved");
+    assert_eq!(apply(&p).status, "configured");
+
+    let current: Vec<String> = [vec![fx.cli.display().to_string()], added.to_vec()].concat();
+    for c in &ours {
+        let entry = config::read_entry(c, &read(&c.config)).unwrap().unwrap();
+        assert_eq!(clients::entry_command(&entry).unwrap(), current, "{}", c.id);
+    }
+    assert!(plan(&fx.host, &req(&fx, &ids)).unwrap().actions.iter().all(|a| a.action == ActionKind::AlreadyCurrent));
+    let rep = doctor(
+        &fx.host,
+        &DoctorRequest { cli_path: Some(fx.cli.clone()), clients: ids.map(String::from).to_vec(), self_test: false, engines: false, ..Default::default() },
+    );
+    for c in &ours {
+        let check = rep.checks.iter().find(|x| x.name == format!("registration:{}", c.id)).unwrap();
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+    }
+}
+
+/// When the CLI has moved, setup changes the program in our entry and nothing else a person has
+/// there, as they wrote it: losing `env` can turn restricted mode off.
+#[test]
+fn setup_keeps_the_settings_a_person_added_to_our_entry() {
+    let claude = r#"{"mcpServers": {"craft-anything": {
+  "command": "/old/craft-anything-cli", // moved
+  "args": ["mcp"],
+  "env": {"CRAFT_ANYTHING_MCP_RESTRICTED": "1"} /* mine */
+}}}
+"#;
+    let grok = "[mcp_servers.craft-anything]\ncommand = \"/old/craft-anything-cli\" # moved\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\n\n[mcp_servers.craft-anything.env] # mine\nCRAFT_ANYTHING_MCP_RESTRICTED = \"1\"\n";
+    let hermes = "mcp_servers:\n  craft-anything: # ours\n    command: /old/craft-anything-cli # moved\n    args:\n    - mcp\n    resources: no\n    env: # mine\n      CRAFT_ANYTHING_MCP_RESTRICTED: '1'\n    enabled: true\n  other:\n    command: other-server\n";
+    let ids = ["claude_code", "grok_build", "hermes"];
+    for eol in ["\n", "\r\n"] {
+        let fx = fixture();
+        let configs = ids.map(|id| clients(&fx.host).into_iter().find(|c| c.id == id).unwrap().config);
+        for (config, text) in configs.iter().zip([claude, grok, hermes]) {
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(config, text.replace('\n', eol)).unwrap();
+        }
+        assert_eq!(apply(&plan(&fx.host, &req(&fx, &ids)).unwrap()).status, "configured");
+
+        // Only the path changes, however each format writes it.
+        for ((id, config), text) in ids.iter().zip(&configs).zip([claude, grok, hermes]) {
+            let (new, text) = (read(config), text.replace('\n', eol));
+            let (before, after) = text.split_once("/old/craft-anything-cli").unwrap();
+            assert!(new.starts_with(before.trim_end_matches('"')) && new.ends_with(after.trim_start_matches('"')), "{id}: {new:?}");
+            let client = clients(&fx.host).into_iter().find(|c| c.id == *id).unwrap();
+            assert_eq!(config::read_entry(&client, &new).unwrap().unwrap()["command"], fx.cli.display().to_string(), "{id}");
+        }
+
+        // Their settings don't make the entry out of date, and one they turned off stays off.
+        std::fs::write(&configs[0], read(&configs[0]).replace("\"args\"", "\"disabled\": true, \"args\"")).unwrap();
+        assert!(plan(&fx.host, &req(&fx, &ids)).unwrap().actions.iter().all(|a| a.action == ActionKind::AlreadyCurrent));
+        let asked =
+            DoctorRequest { cli_path: Some(fx.cli.clone()), clients: ids.map(String::from).to_vec(), self_test: false, engines: false, ..Default::default() };
+        let checks = doctor(&fx.host, &asked).checks;
+        let status = |id: &str| checks.iter().find(|c| c.name == format!("registration:{id}")).unwrap().status;
+        assert_eq!(ids.map(status), [CheckStatus::Warn, CheckStatus::Ok, CheckStatus::Ok]);
+
+        // With its program gone too, turning it on again wouldn't be enough.
+        std::fs::remove_file(&fx.cli).unwrap();
+        let checks = doctor(&fx.host, &asked).checks;
+        let fix = checks.iter().find(|c| c.name == "registration:claude_code").and_then(|c| c.remediation.as_deref()).unwrap();
+        assert!(fix.contains("\"disabled\": true") && fix.contains("setup --client"), "{fix}");
+    }
+}
+
+/// An entry on one line stays on one, and what isn't ours in it stays as it is written, also when
+/// it is somewhere else in the file.
+#[test]
+fn setup_keeps_the_settings_in_a_one_line_yaml_entry() {
+    let old = "keys: &keys {K: v}\nmcp_servers:\n  craft-anything: {env: {K: 'a, b', \"1\": no, command: x}, headers: *keys, command: /old/craft-anything-cli, args: [mcp]} # mine\n";
+    let entry = serde_json::json!({"command": "/b/craft-anything-cli", "args": ["mcp"], "enabled": true});
+    let hermes = clients(&Host::with_home("/h")).into_iter().find(|c| c.id == "hermes").unwrap();
+    let want = old.replace("{env", "{enabled: true, env").replace("/old/craft-anything-cli", "\"/b/craft-anything-cli\"");
+    assert_eq!(config::set_entry(&hermes, old, &entry).unwrap(), want);
 }
 
 #[test]

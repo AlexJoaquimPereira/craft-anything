@@ -32,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read an APK with built-in parsers: the manifest (package, versions, SDK levels, permissions, components with exported state and intent filters, application flags) decoded from binary XML, signing certificates (v1 PKCS#7 files and the v2/v3 signing block; signatures and content digests are verified, but not whether the certificate is one you trust), DEX files and native libraries per ABI.",
             "See what an Android app is called, what it asks permission for, its screens and services, and who signed it.",
             Android,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<PackageParams>,
             android_package_show,
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "A method's Dalvik bytecode as a smali-like listing with registers, resolved strings, types, fields and methods, branch targets, switch and array payloads and try/catch handlers (built-in decoder). With java_source=true and JADX installed, also attaches JADX's Java decompilation of the class.",
             "Read the instructions of one function in an Android app.",
             Android,
-            e.union(Effects::LAUNCHES_PROCESS).union(Effects::WRITES_FILESYSTEM),
+            e.union(Effects::LAUNCHES_PROCESS).union(Effects::WRITES_FILESYSTEM).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<MethodParams>,
             android_method_show,
@@ -87,7 +87,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Decode resources.arsc with the built-in parser: packages, resource types and their configurations (locale, density, night mode, SDK…), every entry with typed values and style bags, string resources per locale; optionally decode compiled res/*.xml files to text. Paged.",
             "See an Android app's text in every language, its colours, styles and layouts.",
             Android,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ResourcesParams>,
             android_resources_read,
@@ -1158,6 +1158,10 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         Value::Null
     };
     let mut lims = warn_lims(&table.warnings);
+    // The value-budget warning explains omitted values, so it is kept past warn_lims' cap.
+    if let Some(w) = table.warnings.iter().skip(50).find(|w| w.starts_with("resource value budget")) {
+        lims.push(Limitation::new("parse_warning", w.clone()));
+    }
     if !capped.is_empty() {
         lims.push(Limitation::new(
             "strings_capped",
@@ -1195,7 +1199,10 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         lims.push(Limitation::new("xml_files_capped", "Only the first 16 xml_files were decoded."));
     }
     if table.truncated {
-        lims.push(Limitation::new("truncated", "The table holds more entries than the decoder's limit; later entries are missing."));
+        lims.push(Limitation::new(
+            "truncated",
+            "The table could not be read in full (the entry limit, the 4096-item limit on a bag, the 256-record limit on a library, the value budget or damaged data); some entries or values are missing. parse_warning limitations describe the value budget and damaged-data causes; the three limits leave none.",
+        ));
         cov.status = CoverageStatus::Partial;
     }
     lims.push(Limitation::new("references_unresolved", "Values that point at other resources are shown as @0x… ids; look them up in this table's entries."));

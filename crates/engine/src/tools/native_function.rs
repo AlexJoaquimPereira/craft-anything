@@ -2,11 +2,11 @@
 //! the containing function of an address, one instruction in detail, call-target resolution,
 //! and best-effort data typing.
 
-use super::native_common::{ev, hex, name_of, native, params_json, resolve_function, select_document, spec, user_names};
+use super::native_common::{ev, function_coverage, hex, name_of, native, params_json, resolve_function, select_document, spec, user_names};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_disasm::{Flow, XrefKind};
+use craft_anything_disasm::{Flow, Function, Insn, Kind, Program, XrefKind};
 use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "The function's assembly as one text listing (address, bytes, instruction, names).",
             "See the machine instructions of a function.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<ProcParams>,
             native_function_disassemble,
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Every instruction of a function with bytes, mnemonic, operands, flow and referenced addresses.",
             "List every instruction of a function.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<ProcParams>,
             native_function_instructions_list,
@@ -125,7 +125,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "The instruction (or data) at an address: operands, flow, registers read and written, references, containing function.",
             "Look closely at one instruction.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<AddrParams>,
             native_instruction_show,
@@ -147,7 +147,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Best-effort typing of data at an address: string, pointer (to a function, string or data), pointer table, integer, or a requested type (u8…u64, i32, i64, f32, f64, pointer, cstring, utf16).",
             "Work out what kind of data is stored somewhere.",
             Native,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<DataTypeParams>,
             native_data_show,
@@ -234,6 +234,7 @@ fn native_function_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             .result(info)
             .summary(summary)
             .confidence(Confidence::Derived)
+            .limitations(an::undecoded_instructions([f]))
             .location(Location::address(f.entry))
             .build()?;
         Ok(ToolOutput::evidence(e))
@@ -279,7 +280,8 @@ fn native_function_disassemble(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolO
         let e = ev(ctx, "native_function_disassemble", params_json(&p))?
             .result(json!({"function": f.name, "entry": hex(f.entry), "assembly": text, "instructions": insns.len()}))
             .summary(format!("{} instructions of {name}.", insns.len()))
-            .coverage(Coverage::complete(insns.len() as u64))
+            .coverage(function_coverage(f, insns.len()))
+            .limitations(an::undecoded_instructions([f]))
             .location(Location::address(f.entry))
             .build()?;
         Ok(ToolOutput::evidence(e))
@@ -297,8 +299,9 @@ fn native_function_callees_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
             .result(json!({"function": f.name, "entry": hex(f.entry), "callees": list}))
             .summary(format!("{name} makes {} calls ({unresolved} unresolved).", list.len()))
             .confidence(Confidence::Derived)
-            .coverage(Coverage::complete(list.len() as u64))
-            .location(Location::address(f.entry));
+            .coverage(function_coverage(f, list.len()))
+            .location(Location::address(f.entry))
+            .limitations(an::undecoded_instructions([f]));
         if unresolved > 0 {
             b = b.limitation(Limitation::new("indirect_calls_unresolved", "calls through registers are listed without a target"));
         }
@@ -328,7 +331,7 @@ fn native_function_callers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
         if list.is_empty() {
             b = b.limitation(Limitation::new("no_static_callers", "no direct callers found; it may be an entry point, a callback or only reached indirectly"));
         }
-        Ok(ToolOutput::evidence(b.build()?))
+        Ok(ToolOutput::evidence(b.limitations(an::undecoded_anywhere(&st.prog)).build()?))
     })
 }
 
@@ -359,15 +362,16 @@ fn native_function_references_list(ctx: &mut Ctx<'_>, params: Value) -> Result<T
             }
         }
         let name = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
-        let dir = match p.direction {
-            Direction::Incoming => "incoming",
-            Direction::Outgoing => "outgoing",
+        let (dir, coverage, undecoded) = match p.direction {
+            Direction::Incoming => ("incoming", Coverage::complete(rows.len() as u64), an::undecoded_anywhere(&st.prog)),
+            Direction::Outgoing => ("outgoing", function_coverage(f, rows.len()), an::undecoded_instructions([f])),
         };
         let e = ev(ctx, "native_function_references_list", params_json(&p))?
             .result(json!({"function": f.name, "entry": hex(f.entry), "direction": p.direction, "references": rows}))
             .summary(format!("{} {dir} references for {name}.", rows.len()))
             .confidence(Confidence::Derived)
-            .coverage(Coverage::complete(rows.len() as u64))
+            .coverage(coverage)
+            .limitations(undecoded)
             .location(Location::address(f.entry))
             .build()?;
         Ok(ToolOutput::evidence(e))
@@ -516,7 +520,8 @@ fn native_function_instructions_list(ctx: &mut Ctx<'_>, params: Value) -> Result
         let e = ev(ctx, "native_function_instructions_list", params_json(&p))?
             .result(json!({"function": f.name, "entry": hex(f.entry), "instructions": rows}))
             .summary(format!("{} instructions in {name}.", rows.len()))
-            .coverage(Coverage::complete(rows.len() as u64))
+            .coverage(function_coverage(f, rows.len()))
+            .limitations(an::undecoded_instructions([f]))
             .location(Location::address(f.entry))
             .build()?;
         Ok(ToolOutput::evidence(e))
@@ -573,6 +578,15 @@ fn native_function_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// Says that the instruction at `a` couldn't be read. `insn` is what stands for it in the function around it, `f`.
+/// Where a function stopped at `a`, nothing does, and the place belongs to no function.
+fn unread_at(prog: &Program, f: Option<&Function>, insn: Option<&Insn>, a: u64) -> Option<Limitation> {
+    match f.filter(|_| insn.is_some_and(|i| i.kind == Kind::Undecoded)) {
+        Some(f) => an::undecoded_instructions([f]),
+        None => an::undecoded_instructions(prog.functions.values().filter(|f| f.stopped_at.contains(&a))),
+    }
+}
+
 fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AddrParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -580,6 +594,7 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let st = native(ctx)?;
     let t = ctx.session.active()?;
     let f = st.prog.function_containing(a);
+    let mut unread = None;
     let (result, summary, conf) = if st.img.is_exec(a) {
         // Decode with the AArch64 constant tracker primed from the block start.
         let insn = match f.and_then(|f| f.block_at(a)) {
@@ -598,9 +613,10 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
                 }
                 found
             }
-            _ => st.img.decode(a, true),
+            _ => instruction_at(&st, f, a),
         };
-        match insn {
+        unread = unread_at(&st.prog, f, insn.as_ref(), a);
+        match insn.filter(|i| i.kind != Kind::Undecoded) {
             Some(i) => {
                 let mut v = insn_json(&st, t, &i);
                 v["kind"] = json!("instruction");
@@ -623,8 +639,22 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             Confidence::Observed,
         )
     };
-    let e = ev(ctx, "native_instruction_show", params_json(&p))?.result(result).summary(summary).confidence(conf).location(Location::address(a)).build()?;
+    let e = ev(ctx, "native_instruction_show", params_json(&p))?
+        .result(result)
+        .summary(summary)
+        .confidence(conf)
+        .limitations(unread)
+        .location(Location::address(a))
+        .build()?;
     Ok(ToolOutput::evidence(e))
+}
+
+/// The instruction at `a` as the function's listing has it: in Thumb code an `it` before it can make
+/// it conditional.
+fn instruction_at(st: &super::native_common::NativeState, f: Option<&craft_anything_disasm::Function>, a: u64) -> Option<craft_anything_disasm::Insn> {
+    f.filter(|_| st.prog.mode == craft_anything_disasm::Mode::T32)
+        .and_then(|f| st.prog.instructions(&st.img, f, true).into_iter().find(|i| i.addr == a))
+        .or_else(|| st.img.decode(a, true))
 }
 
 fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -636,7 +666,9 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let f = st.prog.function_containing(a);
     let call = f.and_then(|f| f.calls.iter().find(|c| c.site == a));
     let jt = f.and_then(|f| f.jump_tables.iter().find(|j| j.site == a));
-    let insn = st.img.decode(a, true);
+    let insn = instruction_at(&st, f, a);
+    // Where a linker's long jump leads is in the instructions before it, which the analysis has read.
+    let far = st.prog.xrefs_from.get(&a).and_then(|refs| refs.iter().find(|x| x.kind == XrefKind::Jump)).map(|x| x.to);
     let (status, targets, mut lims): (&str, Vec<Value>, Vec<Limitation>) = match (call, jt, insn.as_ref().map(|i| i.flow)) {
         (Some(c), _, flow) if c.import.is_some() => {
             let slot = match flow {
@@ -659,13 +691,18 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         (_, _, Some(Flow::IndirectCall { slot: Some(s) } | Flow::IndirectJump { slot: Some(s) })) => {
             ("resolved", vec![json!({"slot": hex(s), "name": name_of(t, &st.prog, s), "pointer_value": st.img.bin.read_ptr(&st.img.data, s).map(hex)})], vec![])
         }
+        (_, _, Some(Flow::IndirectJump { slot: None })) if far.is_some() => {
+            ("resolved", vec![json!({"address": far.map(hex), "name": far.and_then(|x| name_of(t, &st.prog, x))})], vec![])
+        }
         (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) => (
             "unresolved",
             vec![],
             vec![Limitation::new("indirect_target_unknown", "the target is computed at run time (register or table); static analysis can't pin it")],
         ),
-        (_, _, Some(_)) => ("not_a_call", vec![], vec![]),
-        (_, _, None) => ("not_code", vec![], vec![]),
+        (_, _, Some(_)) if insn.as_ref().is_some_and(|i| i.kind != Kind::Undecoded) => ("not_a_call", vec![], vec![]),
+        // The function goes on behind it, so it's code.
+        (_, _, Some(_)) if f.is_some() => ("unresolved", vec![], unread_at(&st.prog, f, insn.as_ref(), a).into_iter().collect()),
+        _ => ("not_code", vec![], unread_at(&st.prog, f, insn.as_ref(), a).into_iter().collect()),
     };
     if f.is_none() && status != "not_code" {
         lims.push(Limitation::new("outside_function", "the site isn't inside a discovered function"));
@@ -807,6 +844,25 @@ mod tests {
     }
 
     #[test]
+    fn one_thumb_instruction_reads_as_in_its_function() {
+        // cbz r1, 1f; it lt; 1: bxlt lr; movs r0, #1; bx lr. The `it` is in the block before the return.
+        let code: Vec<u8> = [0xb101u16, 0xbfb8, 0x4770, 0x2001, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut elf = tk::program_facts::elf_with_functions(&[("f", code)]);
+        // ARM, and an odd entry point: Thumb.
+        elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1001u64.to_le_bytes());
+        let e = engine_with("prog", &elf);
+        let listed = call(&e, "native_function_instructions_list", json!({"function": "0x1000"}));
+        let rows = listed["result"]["instructions"].as_array().unwrap();
+        assert_eq!((rows.len(), &rows[2]["text"]), (5, &json!("bxlt lr")), "{listed}");
+        for row in rows {
+            let at = json!({"address": row["address"]});
+            assert_eq!(call(&e, "native_instruction_show", at.clone())["result"]["text"], row["text"]);
+            assert_eq!(call(&e, "native_call_site_resolve", at)["result"]["instruction"], row["text"]);
+        }
+    }
+
+    #[test]
     fn function_tools() {
         let (elf, l) = tk::elf64(tk::ElfArch::X86_64, true);
         let e = engine_with("prog", &elf);
@@ -897,6 +953,94 @@ mod tests {
         assert_eq!(r["result"]["name"], "main");
     }
 
+    #[test]
+    fn every_answer_about_a_function_says_when_part_of_it_could_not_be_read() {
+        // `helper`'s loop with a byte in it that isn't an instruction in 64-bit code.
+        let (bytes, layout) = tk::elf64(tk::ElfArch::X86_64, true);
+        let mut cut = bytes.clone();
+        let at = usize::try_from(tk::ELF_TEXT_OFF).unwrap() + 0x44;
+        cut[at] = 0x06;
+        let (e, whole) = (engine_with("cut", &cut), engine_with("whole", &bytes));
+        let says = |e: &crate::Engine, tool: &str, params: &serde_json::Value| {
+            let r = call(e, tool, params.clone());
+            let said = r["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "instructions_not_decoded").map(|l| l["message"].to_string());
+            (said, r["coverage"]["status"] == "partial")
+        };
+        let helper = json!({"function": "helper"});
+        for (tool, params, partial) in [
+            ("native_function_show", &helper, false),
+            ("native_function_disassemble", &helper, true),
+            ("native_function_instructions_list", &helper, true),
+            ("native_function_callees_list", &helper, true),
+            ("native_function_references_list", &json!({"function": "helper", "direction": "outgoing"}), true),
+            ("native_function_references_list", &json!({"function": "main", "direction": "incoming"}), false),
+            ("native_function_callers_list", &json!({"function": "main"}), false),
+            ("native_function_pseudocode", &helper, false),
+            ("native_function_study", &helper, false),
+            ("native_api_show", &helper, false),
+            ("native_value_flow_show", &helper, false),
+            // It calls `helper`.
+            ("native_value_flow_show", &json!({"function": "main"}), false),
+            ("native_call_graph_show", &json!({"address": "helper"}), false),
+            ("native_call_path_find", &json!({"start": "helper"}), false),
+            ("native_functions_list", &json!({}), false),
+            ("native_functions_search", &json!({"pattern": "helper"}), false),
+            ("native_functions_decompile", &json!({"addresses": ["helper"]}), false),
+            ("native_name_xrefs_list", &json!({"name": "main"}), false),
+            ("native_xrefs_list", &json!({"address": format!("{:#x}", layout.code_va)}), false),
+        ] {
+            let (said, is_partial) = says(&e, tool, params);
+            assert!(said.is_some_and(|m| m.contains(&format!("{:#x}", layout.code_va + 0x44))), "{tool}");
+            assert_eq!(is_partial, partial, "{tool}");
+            assert_eq!(says(&whole, tool, params).0, None, "{tool}");
+        }
+        // Another function of the same program was read whole.
+        assert_eq!(says(&e, "native_function_show", &json!({"function": "main"})).0, None);
+        assert_eq!(says(&e, "native_functions_decompile", &json!({"addresses": ["main"]})).0, None);
+        // Two versions of a program, of which only one was read whole.
+        let [left, right] = [("cut", &cut), ("whole", &bytes)].map(|(name, b)| tk::temp_file(name, b));
+        assert!(says(&e, "app_builds_line_up", &json!({"left": left, "right": right})).0.is_some());
+        assert_eq!(says(&e, "app_builds_line_up", &json!({"left": right, "right": right})).0, None);
+        // The part that wasn't read can differ.
+        for (file, not_compared) in [(&left, 1), (&right, 0)] {
+            assert_eq!(call(&e, "app_builds_line_up", json!({"left": file, "right": file}))["result"]["counts"]["not_compared"], not_compared);
+        }
+        // On arm64 the function goes on behind such an instruction, and one can ask about it alone.
+        let (mut arm64, layout64) = tk::elf64(tk::ElfArch::Aarch64, true);
+        // One is in `helper` and one in `main`, which stops at the next: from there on they reach to `helper`.
+        for offset in [tk::a64::HELPER + 4, 0x20].into_iter().chain((0x28..tk::a64::HELPER).step_by(4)) {
+            let at = usize::try_from(tk::ELF_TEXT_OFF + offset).unwrap();
+            arm64[at..at + 4].copy_from_slice(&0x04a1_0000u32.to_le_bytes());
+        }
+        let (e64, place) = (engine_with("arm64", &arm64), json!({"address": format!("{:#x}", layout64.code_va + tk::a64::HELPER + 4)}));
+        assert!(says(&e64, "native_instruction_show", &place).0.is_some() && says(&e64, "native_call_site_resolve", &place).0.is_some());
+        assert_eq!(call(&e64, "native_call_site_resolve", place)["result"]["status"], "unresolved");
+        let arm64_at = |offset: u64| json!({"address": format!("{:#x}", layout64.code_va + offset)});
+        assert_eq!(says(&e64, "native_instruction_show", &arm64_at(tk::a64::HELPER + 5)).0, None);
+        for (offset, named) in [(0x20, true), (0x28, true), (0x2c, false)] {
+            for tool in ["native_instruction_show", "native_call_site_resolve"] {
+                assert_eq!(says(&e64, tool, &arm64_at(offset)).0.is_some(), named, "{tool} {offset:#x}");
+            }
+        }
+        // There the cursor goes on by the byte, as at every place that isn't an instruction.
+        let next = call(&e64, "native_cursor_forward", arm64_at(0x30));
+        assert_eq!((&next["result"]["address"], &next["result"]["unit"]), (&arm64_at(0x31)["address"], &json!("byte")));
+        // An x86 function stops there: the place that its limitation names says why, and the ones beside it don't.
+        for (offset, named) in [(0x44, true), (0x45, false)] {
+            let place = json!({"address": format!("{:#x}", layout.code_va + offset)});
+            for tool in ["native_instruction_show", "native_call_site_resolve"] {
+                assert_eq!(says(&e, tool, &place).0.is_some(), named, "{tool} {offset:#x}");
+            }
+        }
+        // Several functions at once: the number and the place are of those asked for.
+        cut[at - 0x44 + 15] = 0x06;
+        let e = engine_with("two", &cut);
+        for (asked, count, first) in [(&["helper", "helper"][..], 1, 0x44), (&["helper", "main"], 2, 15)] {
+            let message = says(&e, "native_functions_decompile", &json!({"addresses": asked})).0.unwrap();
+            assert!(message.contains(&format!("{count}, the first at {:#x};", layout.code_va + first)), "{message}");
+        }
+    }
+
     /// #350: Function summaries use the annotated name after a rename.
     #[test]
     fn function_summaries_use_annotated_name_after_rename() {
@@ -922,6 +1066,17 @@ mod tests {
         let inside = format!("{:#x}", l.code_va + 4);
         let find = call(&e, "native_function_find", json!({"address": inside}));
         assert!(find["summary"].as_str().unwrap().contains("is inside RenamedEntry "));
+    }
+
+    #[test]
+    fn call_site_resolve_follows_a_linkers_long_jump() {
+        let (mut bytes, layout) = tk::elf64(tk::ElfArch::Aarch64, true);
+        // main: adrp x16, this page; add x16, x16, #helper; br x16
+        let helper = (layout.code_va + tk::a64::HELPER) as u32 & 0xfff;
+        let code = [0x9000_0010, 0x9100_0210 | helper << 10, 0xd61f_0200u32].map(u32::to_le_bytes).concat();
+        bytes[tk::ELF_TEXT_OFF as usize..][..code.len()].copy_from_slice(&code);
+        let r = call(&engine_with("prog", &bytes), "native_call_site_resolve", json!({"address": format!("{:#x}", layout.code_va + 8)}));
+        assert_eq!((&r["result"]["status"], &r["result"]["targets"][0]["name"]), (&json!("resolved"), &json!("helper")), "{r}");
     }
 
     #[test]

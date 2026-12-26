@@ -66,6 +66,25 @@
       "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
       "type": "boolean"
     },
+    "build_budget_usd": {
+      "description": "What builds billed to an API key may spend in this project before the build stops and asks\n(US dollars); none: no limit. Subscription and local-model builds don't count against it.\nThe person's, like the asset budget: read it through [`Manifest::build_budget`].",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "build_stage": {
+      "description": "The stage of the build method the next build run without a saved session works on (#2186).\nThe person sets it; nothing moves it on by itself. None, or a stage this build doesn't\nknow: the whole method, as before stages were kept.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildStage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "builder": {
       "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
       "type": [
@@ -87,6 +106,15 @@
         "$ref": "#/$defs/CheckResult"
       }
     },
+    "command_limit_minutes": {
+      "description": "The most minutes one of the builder's own shell commands may run in this project; none:\nthe ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending\nlimit: read it through [`crate::settings::BuildSettings::command_limit_for`].",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "created_ms": {
       "type": "integer",
       "format": "uint64",
@@ -94,6 +122,10 @@
     },
     "decompiled": {
       "description": "The builder has read the original's code (a decompiled function) in this project, in any run.\nDeep mode reminds a builder that hasn't; kept here because every request starts a new run, so\na run-only flag repeated the reminder after each request. An older build drops it when it\nsaves, which costs at most one more reminder, so the format version stays.",
+      "type": "boolean"
+    },
+    "fresh_conversation": {
+      "description": "The person asked for the builder's next turn to start a new conversation instead of\ncontinuing the saved one (#2436): a long conversation is sent again on every turn, so it\ngrows costly. The next build sends the brief and what the project kept, and clears this\nonce that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).",
       "type": "boolean"
     },
     "generate_assets": {
@@ -105,6 +137,24 @@
       "description": "The agent's last plain-words summary, shown when the project is reopened.",
       "type": "string",
       "default": ""
+    },
+    "last_reply_deep": {
+      "description": "The mode `last_reply` was written in (`true`: Deep); none: not recorded, so it counts as\nDeep. Read the reply for a builder through [`Manifest::last_reply_for_mode`].",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "limits_to_tell": {
+      "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LimitsToTell"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "name": {
       "type": "string"
@@ -213,6 +263,36 @@
         }
       ]
     },
+    "BuildStage": {
+      "description": "One stage of the build method (#2186), in the order a build goes through them. A later build\nrun with no saved session to carry on is told only its stage's part of the method; the first\nbuild, and a project with no stage recorded, get the whole method.",
+      "oneOf": [
+        {
+          "description": "Study the evidence and settle the open questions.",
+          "type": "string",
+          "const": "investigate"
+        },
+        {
+          "description": "Plan the work as a checklist.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Write the code.",
+          "type": "string",
+          "const": "code"
+        },
+        {
+          "description": "Make it build.",
+          "type": "string",
+          "const": "compile"
+        },
+        {
+          "description": "Check it against the original.",
+          "type": "string",
+          "const": "test"
+        }
+      ]
+    },
     "CheckResult": {
       "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `passed` and `similarity`, never `note` (which is for people).",
       "type": "object",
@@ -253,6 +333,12 @@
         },
         "note": {
           "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
         },
         "pages": {
           "type": "array",
@@ -316,6 +402,21 @@
       "required": [
         "title",
         "passed"
+      ]
+    },
+    "LimitsToTell": {
+      "description": "What a project still has to be told about its build limits before its next build (R5.3).",
+      "oneOf": [
+        {
+          "description": "A new project: the limits it will use, before its first build.",
+          "type": "string",
+          "const": "new"
+        },
+        {
+          "description": "A project from before the limits' defaults changed: the command time limit's new ceiling,\nand a spending limit offered when it has none.",
+          "type": "string",
+          "const": "changed"
+        }
       ]
     },
     "PageLikeness": {
