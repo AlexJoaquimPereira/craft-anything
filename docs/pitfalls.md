@@ -381,6 +381,15 @@ opened, and a project's original capture was that new-tab page (#3151). Once a t
 the tools after it look up that tab by its target id (`SiteBrowser::opened_tab`, as `own_tab` does in
 the person's browser), and a capture checks the page is not one of the browser's own.
 
+**Vivaldi never answered a page we attached to too early.** It writes `DevToolsActivePort` about 0.1 s
+after it starts, but lists its first page with an empty `title` until that page commits (about 0.7 s,
+over 2 s on a loaded machine). A `Page.enable` sent before then is never answered, and neither is any
+later attach to that page, so every website tool ended in "the browser did not answer in time" (#2915).
+A fixed delay fails under load and a retry can't recover a wedged page. `Browser::launch` now polls
+`/json/list` over HTTP, without attaching, until a page has a title (`await_first_page`); Chromium has
+one within 50 ms (Chromium 158), and Chrome and Edge on Windows 11 within 0.2 s; Brave was not tried. A browser that is attached to by a different path (`launch_app`, `cdp_endpoint`) is not
+held up.
+
 **A separate config folder hides the agent's own settings.** To keep a live run from touching the
 real `config.toml`, `XDG_CONFIG_HOME` was pointed at a scratch folder; the agent CLI we start reads
 the same variable, lost its own provider settings, and failed with "unsupported provider". Back up
