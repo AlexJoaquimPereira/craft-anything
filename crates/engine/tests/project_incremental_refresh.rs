@@ -323,25 +323,28 @@ fn an_unknown_change_refuses_a_prepared_refresh() {
 }
 
 #[test]
-fn engine_open_preserves_current_permissions_and_supplied_metadata() {
+fn engine_open_installs_supplied_metadata_even_when_live_permissions_differ() {
     let dir = tempfile::tempdir().unwrap();
     let first = project(&dir.path().join("project.cany"));
     let engine = Engine::new(Session::isolated(dir.path()));
     engine.open_project(first.clone()).unwrap();
     engine.session().project_mut().unwrap().meta.allowed_tools.push("run_program".into());
 
-    // Same root: keep non-permission metadata from the supplied project while preserving the
-    // session's newer allow-list.
+    // Same root: the supplied project's saved metadata, including an allow-list removal,
+    // wins when nothing changes during the read; a stale live grant is not carried over.
     let mut supplied = first;
     supplied.meta.name = "Renamed on disk".into();
+    supplied.meta.allowed_tools.clear();
+    supplied.save_meta().unwrap();
     engine.open_project(supplied).unwrap();
     let open = engine.session().project.clone().unwrap();
     assert_eq!(open.meta.name, "Renamed on disk");
-    assert_eq!(open.meta.allowed_tools, ["run_program"]);
+    assert!(open.meta.allowed_tools.is_empty());
 
     // Another root: keep the supplied project's metadata rather than the currently open one.
     let mut other = project(&dir.path().join("other.cany"));
     other.meta.allowed_tools.push("other_tool".into());
+    other.save_meta().unwrap();
     engine.open_project(other).unwrap();
     assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["other_tool"]);
 }

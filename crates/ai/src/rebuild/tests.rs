@@ -5106,6 +5106,28 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
     assert!(ran, "it is checked again");
 }
 
+/// Repeated concurrent session changes can overtake every optimistic turn-end read; the final
+/// refresh falls back under the session lock so the turn doesn't finish with its saved finding
+/// missing from the open project.
+#[test]
+fn a_contended_turn_end_refresh_falls_back_under_the_lock() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while refresh was contended", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let contender = engine.clone();
+    refresh_investigation_with(&engine, &ws, move || {
+        let _ = contender.session().project_mut();
+    });
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
 /// #1734 review: a tool finished while another held the session, so the investigation view waited
 /// for a free moment; a stopped check then ended the turn early. The view still gets what the
 /// finished tool wrote.

@@ -980,9 +980,14 @@ impl Worker {
     /// working in the app's session beside it would post its questions to this project (#943).
     fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {
         let dir = ws.investigation_dir();
-        let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
+        let mut project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
         if let Some(app) = self.engine.app() {
             app.open_project(project.clone())?;
+            // The app-side open may have reloaded metadata saved while it read (such as a new
+            // permission); give this run engine the same current metadata.
+            if let Ok(latest) = Project::open(&dir) {
+                project = latest;
+            }
         }
         self.engine.open_project(project)?;
         self.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
@@ -2536,8 +2541,16 @@ fn refresh_start(engine: &Arc<Engine>, ws: &Workspace, nonblocking: bool) -> Ref
 
 /// Read the investigation again after the builder's tools changed it; a view refresh, so a
 /// failure is only logged. File reads and hashing happen before taking the session lock, and
-/// another call changing the session meanwhile makes the refresh prepare again.
+/// another call changing the session meanwhile makes the refresh prepare again; after repeated
+/// contention it refreshes once under the session lock so a finished turn does not leave its
+/// saved findings unpublished.
 fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
+    refresh_investigation_with(engine, ws, || {});
+}
+
+/// The retry loop behind [`refresh_investigation`]. `after_prepare` runs after each optimistic
+/// read and before its session-locked apply, so tests can interleave a session change.
+fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_prepare: impl FnMut()) {
     const TRIES: usize = 8;
     for _ in 0..TRIES {
         let RefreshStart::Ready(seed, project) = refresh_start(engine, ws, false) else {
@@ -2550,12 +2563,20 @@ fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
                 return;
             }
         };
+        after_prepare();
         let mut session = engine.session();
         if session.apply_project_refresh(prepared, &seed) {
             return;
         }
     }
-    log::warn!("Couldn't refresh the investigation: the project kept changing while it was being read.");
+    let target = ws.investigation_dir();
+    let mut session = engine.session();
+    let Some(project) = session.project.clone().filter(|project| project.root == target) else {
+        return;
+    };
+    if let Err(error) = session.open_project(project) {
+        log::warn!("Couldn't refresh the investigation: {}", error.message);
+    }
 }
 
 /// What the tools working for the builder say that the feed hasn't shown yet (a decompile waiting
