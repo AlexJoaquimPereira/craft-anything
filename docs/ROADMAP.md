@@ -1601,6 +1601,7 @@ Owner: open · Status: in progress
       the caller holds the session lock, so a large project on a slow or network drive holds up
       every other tool for that long (review of #2211). Read and hash outside the lock, then take
       it only to swap in what changed
+      — claimed: AlexJoaquimPereira, branch refactor/r2.2-refresh-outside-lock
 - [x] Offer OpenCode locally and over SSH with its own visible chat models and supported thinking
       depths (Low, Medium, High, Xhigh, Max) in settings and headless clients. Choices are validated
       before saving; explicit choices are refused at execution until native MCP support is available.
