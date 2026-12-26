@@ -3,7 +3,7 @@
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -363,9 +363,238 @@ pub fn clone_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink_or_copy(from, to).map(|_| ())
 }
 
+/// Why [`create_new_within`] refused a path under its folder.
+#[derive(Debug)]
+pub enum Refused {
+    /// A part of the path isn't one plain name (empty, `.`, `..`, a root, a drive or a separator).
+    UnsafeName(String),
+    /// A part of the path is a symbolic link or a junction.
+    Link(PathBuf),
+    /// A part of the path that must be a folder is something else.
+    NotAFolder(PathBuf),
+    /// The folder the file would go in is, in reality, outside the root.
+    Outside(PathBuf),
+    /// The file is already there (not a link); nothing is overwritten.
+    Exists(PathBuf),
+    /// Reading or creating a part of the path failed.
+    Io(PathBuf, std::io::Error),
+}
+
+impl Refused {
+    /// A short, stable name for the reason, for counts in a result.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Refused::UnsafeName(_) => "unsafe_name",
+            Refused::Link(_) => "link",
+            Refused::NotAFolder(_) => "not_a_folder",
+            Refused::Outside(_) => "outside",
+            Refused::Exists(_) => "exists",
+            Refused::Io(..) => "io",
+        }
+    }
+
+    /// The same refusal with its path shown under `named`, the folder as the person gave it,
+    /// instead of under `root`, its real path (`\\?\C:\…` on Windows).
+    pub fn shown_under(self, root: &Path, named: &Path) -> Self {
+        let show = |at: PathBuf| at.strip_prefix(root).map(|rest| named.join(rest)).unwrap_or(at);
+        match self {
+            Refused::UnsafeName(name) => Refused::UnsafeName(name),
+            Refused::Link(at) => Refused::Link(show(at)),
+            Refused::NotAFolder(at) => Refused::NotAFolder(show(at)),
+            Refused::Outside(at) => Refused::Outside(show(at)),
+            Refused::Exists(at) => Refused::Exists(show(at)),
+            Refused::Io(at, e) => Refused::Io(show(at), e),
+        }
+    }
+}
+
+/// Why a new file couldn't be made at `path` although the system says something is there, from what
+/// a second look (`seen`) found. A look that fails is a failure to read, not a file that's there.
+fn in_the_way(path: PathBuf, seen: std::io::Result<std::fs::Metadata>) -> Refused {
+    match seen {
+        Ok(m) if m.file_type().is_symlink() => Refused::Link(path),
+        Ok(_) => Refused::Exists(path),
+        Err(e) => Refused::Io(path, e),
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::UnsafeName(name) => write!(f, "{name:?} isn't a plain file or folder name"),
+            Refused::Link(at) => write!(f, "{} is a link, which could lead outside the folder", at.display()),
+            Refused::NotAFolder(at) => write!(f, "{} is there and isn't a folder", at.display()),
+            Refused::Outside(at) => write!(f, "{} is outside the folder", at.display()),
+            Refused::Exists(at) => write!(f, "{} already exists", at.display()),
+            Refused::Io(at, e) => write!(f, "{}: {e}", at.display()),
+        }
+    }
+}
+
+/// `root` made if needed and resolved to its real path, once, for [`create_new_within`]. A root that
+/// is itself a link is followed here, as the person named it; nothing under it is.
+pub fn real_folder(root: &Path) -> Result<PathBuf, ToolError> {
+    std::fs::create_dir_all(root).map_err(|e| ToolError::io(root.display(), e))?;
+    let real = std::fs::canonicalize(root).map_err(|e| ToolError::io(root.display(), e))?;
+    if !real.is_dir() {
+        return Err(ToolError::invalid(format!("{} isn't a folder", root.display())));
+    }
+    Ok(real)
+}
+
+/// Create the new file `parts` (plain names, the last one the file's) under `root`, which must be a
+/// real path from [`real_folder`]. Missing folders are made one level at a time; a part that is a link
+/// or junction, a folder whose real path leaves `root`, or a file already there is refused, and the
+/// file is opened without following a link. What a hostile archive names can't write outside `root`;
+/// another program racing to swap a checked folder for a link between the check and the open isn't
+/// covered (safe Rust has no `openat`), though the real-path check after the folders are made narrows it.
+pub fn create_new_within(root: &Path, parts: &[&str]) -> Result<(std::fs::File, PathBuf), Refused> {
+    let Some((file, folders)) = parts.split_last() else {
+        return Err(Refused::UnsafeName(String::new()));
+    };
+    for part in parts {
+        let mut components = Path::new(part).components();
+        let plain = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
+        if !plain || part.contains(['/', '\\', ':', '\0']) {
+            return Err(Refused::UnsafeName((*part).to_string()));
+        }
+    }
+    let mut at = root.to_path_buf();
+    for folder in folders {
+        at.push(folder);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => return Err(Refused::Link(at)),
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(Refused::NotAFolder(at)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                // Made by someone else meanwhile: look again rather than trust it.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&at) {
+                    Ok(m) if m.file_type().is_symlink() => return Err(Refused::Link(at)),
+                    Ok(m) if m.is_dir() => {}
+                    Ok(_) => return Err(Refused::NotAFolder(at)),
+                    Err(e) => return Err(Refused::Io(at, e)),
+                },
+                Err(e) => return Err(Refused::Io(at, e)),
+            },
+            Err(e) => return Err(Refused::Io(at, e)),
+        }
+    }
+    // A reparse point `is_symlink` doesn't name (or a link raced in) still can't take the file out.
+    let real = std::fs::canonicalize(&at).map_err(|e| Refused::Io(at.clone(), e))?;
+    if !real.starts_with(root) {
+        return Err(Refused::Outside(at));
+    }
+    let path = at.join(file);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Refused::Link(path)),
+        Ok(_) => return Err(Refused::Exists(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Refused::Io(path, e)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a raced-in link is opened (and refused as existing), not followed.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    match options.open(&path) {
+        Ok(f) => Ok((f, path)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let seen = std::fs::symlink_metadata(&path);
+            Err(in_the_way(path, seen))
+        }
+        Err(e) => Err(Refused::Io(path, e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creates_nested_files_within_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        let (mut f, path) = create_new_within(&root, &["a", "b", "c.txt"]).unwrap();
+        f.write_all(b"hi").unwrap();
+        assert_eq!(path, root.join("a").join("b").join("c.txt"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"hi");
+        assert!(matches!(create_new_within(&root, &["a", "b", "c.txt"]), Err(Refused::Exists(_))));
+        assert!(matches!(create_new_within(&root, &["a", "b", "c.txt", "d"]), Err(Refused::NotAFolder(_))));
+        for bad in [&[".."][..], &["a", "..", "x"], &["a/b"], &[""], &[], &["a", "b\\c"]] {
+            assert!(matches!(create_new_within(&root, bad), Err(Refused::UnsafeName(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_gone_on_the_second_look_is_an_io_refusal_not_a_file_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let refused = in_the_way(path.clone(), std::fs::symlink_metadata(&path));
+        assert!(matches!(&refused, Refused::Io(at, e) if *at == path && e.kind() == std::io::ErrorKind::NotFound), "{refused:?}");
+        assert_eq!(refused.kind(), "io");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(matches!(in_the_way(path.clone(), std::fs::symlink_metadata(&path)), Refused::Exists(_)));
+    }
+
+    #[test]
+    fn a_refusal_shows_the_folder_as_it_was_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("out");
+        let root = real_folder(&named).unwrap();
+        std::fs::write(named.join("a"), b"x").unwrap();
+        let refused = create_new_within(&root, &["a", "b"]).unwrap_err().shown_under(&root, &named);
+        assert!(matches!(&refused, Refused::NotAFolder(at) if *at == named.join("a")), "{refused:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_under_the_folder_are_refused_and_nothing_is_written_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = real_folder(&dir.path().join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("planted")).unwrap();
+        let refused = create_new_within(&root, &["planted", "x.txt"]).unwrap_err();
+        assert!(matches!(refused, Refused::Link(_)), "{refused:?}");
+        assert_eq!(refused.kind(), "link");
+        // Deeper: the link is a middle part.
+        assert!(matches!(create_new_within(&root, &["planted", "deep", "x.txt"]), Err(Refused::Link(_))));
+        // The file itself, as a dangling link or a link to a file outside.
+        std::os::unix::fs::symlink(outside.path().join("gone.txt"), root.join("dangling.txt")).unwrap();
+        assert!(matches!(create_new_within(&root, &["dangling.txt"]), Err(Refused::Link(_))));
+        std::fs::write(outside.path().join("real.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("real.txt"), root.join("to-file.txt")).unwrap();
+        assert!(matches!(create_new_within(&root, &["to-file.txt"]), Err(Refused::Link(_))));
+        assert_eq!(std::fs::read(outside.path().join("real.txt")).unwrap(), b"keep");
+        let left: Vec<_> = std::fs::read_dir(outside.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("real.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_a_link_is_followed_once_and_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = dir.path().join("out");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        std::os::unix::fs::symlink(outside.path(), real.path().join("sub")).unwrap();
+        let root = real_folder(&link).unwrap();
+        assert_eq!(root, std::fs::canonicalize(real.path()).unwrap());
+        let (_, path) = create_new_within(&root, &["ok", "f"]).unwrap();
+        assert!(path.starts_with(&root));
+        assert!(matches!(create_new_within(&root, &["sub", "f"]), Err(Refused::Link(_))));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn lock_files_are_regular_private_and_do_not_create_parent_directories() {
