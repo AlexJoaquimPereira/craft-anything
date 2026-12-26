@@ -263,7 +263,8 @@ impl Engine {
 
     /// One non-blocking attempt to refresh the currently open project through the same two-phase
     /// read and swap as [`Engine::refresh_open_project`]. Returns a timed-out error immediately
-    /// when the session is busy or changes during preparation, leaving the caller to retry.
+    /// when the session is busy or changes during preparation, leaving the caller to retry. When
+    /// the session is free it still performs one synchronous project read.
     pub fn try_refresh_open_project(&self) -> Result<(), ToolError> {
         let (seed, project) = {
             let Some(session) = self.try_session() else { return Err(project_refresh_busy()) };

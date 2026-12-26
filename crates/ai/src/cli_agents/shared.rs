@@ -92,6 +92,8 @@ impl SharedConversation {
                             refresh_warned = false;
                         }
                         if refresh_pending {
+                            // Non-blocking on the session lock; when it is free this attempt
+                            // still finishes its one project read before commands are handled.
                             match engine.try_refresh_open_project() {
                                 Ok(()) => refresh_pending = false,
                                 Err(error) if error.code == craft_anything_evidence::ErrorCode::TimedOut => {

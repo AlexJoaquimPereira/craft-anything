@@ -214,16 +214,18 @@ impl Session {
         ProjectRefreshSeed { version: self.project_refresh_version, root, previous, annotations, investigation }
     }
 
-    /// The project metadata to install when opening `supplied`: the currently open project when
-    /// both name the same root, so saved metadata changes such as allowed tools survive the
-    /// refresh; otherwise the supplied project's metadata.
+    /// The project metadata to install when opening `supplied`: for the same root, keep the
+    /// supplied project's metadata and copy only the current open project's `allowed_tools`, so
+    /// a permission saved during the read survives without hiding other disk metadata; for
+    /// another root, keep the supplied project's metadata as it is.
     pub(crate) fn project_snapshot_for_refresh(&self, supplied: &Project) -> Project {
+        let mut project = supplied.clone();
         if let Some(open) = &self.project
             && crate::workspace::normalized(&open.root) == crate::workspace::normalized(&supplied.root)
         {
-            return open.clone();
+            project.meta.allowed_tools.clone_from(&open.meta.allowed_tools);
         }
-        supplied.clone()
+        project
     }
 
     /// Swap in a project refresh prepared outside the session lock. Returns `false` without

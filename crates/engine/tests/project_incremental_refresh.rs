@@ -323,16 +323,21 @@ fn an_unknown_change_refuses_a_prepared_refresh() {
 }
 
 #[test]
-fn engine_open_same_root_preserves_current_metadata_and_other_roots_use_supplied_metadata() {
+fn engine_open_preserves_current_permissions_and_supplied_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let first = project(&dir.path().join("project.cany"));
     let engine = Engine::new(Session::isolated(dir.path()));
     engine.open_project(first.clone()).unwrap();
     engine.session().project_mut().unwrap().meta.allowed_tools.push("run_program".into());
 
-    // Same root: the older supplied snapshot must not replace the session's newer allow-list.
-    engine.open_project(first).unwrap();
-    assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["run_program"]);
+    // Same root: keep non-permission metadata from the supplied project while preserving the
+    // session's newer allow-list.
+    let mut supplied = first;
+    supplied.meta.name = "Renamed on disk".into();
+    engine.open_project(supplied).unwrap();
+    let open = engine.session().project.clone().unwrap();
+    assert_eq!(open.meta.name, "Renamed on disk");
+    assert_eq!(open.meta.allowed_tools, ["run_program"]);
 
     // Another root: keep the supplied project's metadata rather than the currently open one.
     let mut other = project(&dir.path().join("other.cany"));
@@ -348,7 +353,7 @@ fn try_refresh_open_project_returns_while_another_thread_holds_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let project = project(&dir.path().join("project.cany"));
     let engine = Arc::new(Engine::new(Session::isolated(dir.path())));
-    engine.open_project(project).unwrap();
+    engine.open_project(project.clone()).unwrap();
     let locked = engine.session();
     let (tx, rx) = mpsc::channel();
     let worker = engine.clone();
@@ -359,6 +364,12 @@ fn try_refresh_open_project_returns_while_another_thread_holds_the_session() {
     assert_eq!(result.unwrap_err().code, craft_anything_evidence::ErrorCode::TimedOut);
     drop(locked);
     handle.join().unwrap();
+
+    // Once the lock is free, the same attempt refreshes newly stored evidence.
+    let added = evidence(1, 32);
+    project.store_evidence(&added).unwrap();
+    engine.try_refresh_open_project().expect("a free session refreshes the project");
+    assert_eq!(engine.session().evidence(&added.id), Some(&added));
 }
 
 #[test]
