@@ -608,7 +608,15 @@ fn off_limits_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Opti
                 "Glob" | "Grep" | "LS" => touches(&s("path")) || mentions(&s("pattern"), root) || mentions(&s("glob"), root),
                 t if runs_command(t) => {
                     let command = s("command");
-                    mentions(&command, root) || command_reaches(&command, from.unwrap_or(&ws.root), root, &ws.root)
+                    let reaches =
+                        command_readings(&command).iter().any(|c| mentions(c, root)) || command_reaches(&command, from.unwrap_or(&ws.root), root, &ws.root);
+                    if !reaches && let Some(link) = link_into(&ws.app_dir(), root, &ws.root) {
+                        return Some(format!(
+                            "Clean room: {} is a link that leads to the original, so a command that searches folders could read it. No command runs while it is there; ask the person to remove the link.",
+                            link.display()
+                        ));
+                    }
+                    reaches
                 }
                 _ => false,
             }
@@ -616,7 +624,7 @@ fn off_limits_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Opti
         crate::workspace::TargetRef::Website { url } => match host_of(url) {
             Some(host) => match tool {
                 "WebFetch" => host_of(&s("url")).is_some_and(|h| same_site(&h, &host)),
-                t if runs_command(t) => s("command").to_ascii_lowercase().contains(&host),
+                t if runs_command(t) => command_readings(&s("command")).iter().any(|c| c.to_ascii_lowercase().contains(&host)),
                 _ => false,
             },
             None => false,
@@ -640,6 +648,71 @@ fn mentions(text: &str, dir: &Path) -> bool {
     text.contains(d) || bash.is_some_and(|b| text.contains(&b))
 }
 
+/// A command as written, and as the shells that may run it read their escapes: PowerShell's
+/// backtick, an escaped quote (`\"`, a quote for the inner shell), and on Windows cmd's `^`
+/// (`l^nk` is `lnk`) and the `,` it splits words at. Escapes are taken off until none is left,
+/// since a shell started by another takes off its own.
+fn command_readings(command: &str) -> Vec<String> {
+    let mut readings = vec![command.to_string()];
+    let mut add = |reading: String| {
+        if !readings.contains(&reading) {
+            readings.push(reading);
+        }
+    };
+    let escapes: &[char] = if cfg!(windows) { &['^', '`'] } else { &['`'] };
+    let mut plain = command.replace("\\\"", "'");
+    add(plain.clone());
+    while plain.contains(escapes) {
+        let mut chars = plain.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            out.extend(if escapes.contains(&c) { chars.next() } else { Some(c) });
+        }
+        plain = out;
+        add(plain.clone());
+    }
+    if cfg!(windows) {
+        add(plain.replace(',', " "));
+    }
+    readings
+}
+
+/// The most entries [`link_into`] looks at.
+/// shortcut: a link past this many entries isn't found, raise it if a scan before each command
+/// may take longer.
+const MAX_LINK_LOOKS: usize = 20_000;
+
+/// `app` or the first link under it, nearest first, that leads into `root` outside the project or
+/// to a folder `root` is in. A program that walks folders itself (`findstr /s`) reads through such
+/// a link without the command naming it. A link that leads nowhere opens nothing and doesn't
+/// count, and other links aren't followed to look for more.
+fn link_into(app: &Path, root: &Path, project: &Path) -> Option<PathBuf> {
+    let root = crate::workspace::real_path(root)?;
+    let leads =
+        |link: &Path| crate::workspace::real_path(link).is_some_and(|real| inside(&root, &real) || inside(&real, &root)) && !really_inside(project, link);
+    if leads(app) {
+        return Some(app.to_path_buf());
+    }
+    let mut looks = MAX_LINK_LOOKS;
+    let mut open = std::collections::VecDeque::from([app.to_path_buf()]);
+    while let Some(folder) = open.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            looks = looks.checked_sub(1)?;
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_symlink() {
+                if leads(&path) {
+                    return Some(path);
+                }
+            } else if kind.is_dir() {
+                open.push_back(path);
+            }
+        }
+    }
+    None
+}
+
 /// The most folders a command's `cd`s may leave the shell in that [`command_reaches`] keeps track
 /// of; a command with more is refused, since where its paths land is no longer followed.
 const MAX_COMMAND_FOLDERS: usize = 32;
@@ -657,10 +730,19 @@ const COMMAND_BREAKS: [char; 7] = [';', '&', '|', '(', ')', '<', '>'];
 /// matched against the original's folder name by name, and against what is on disk, so one that
 /// passes through a link (`link/*.txt`, `l*/x`, `l*/../x`) is followed too ([`wildcard_opens`]).
 /// A word is also read as bash expands its braces ([`brace_words`]), and bash's extended patterns
-/// and dash's `.*` (which matches `..`) count as wildcards. This reads the text alone: a path the
+/// and dash's `.*` (which matches `..`) count as wildcards. Quoted text with spaces is read as a
+/// command too, for the shell it may be passed to (`powershell -Command "…"`, `sh -c '…'`), and
+/// all of it in each of its [`command_readings`]. This reads the text alone: a path the
 /// command builds when it runs (`$VAR`, `$(…)`, a script's own `cd`), or a folder above the
 /// original that a program walks into (`find ..`), isn't seen.
 fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> bool {
+    // `shopt -s nocaseglob` (or `bash -O nocaseglob`) makes bash's wildcards ignore case.
+    let mut budget = WildcardBudget::new(command.to_ascii_lowercase().contains("nocaseglob"));
+    command_readings(command).iter().any(|reading| reading_reaches(reading, &[from.to_path_buf()], root, project, &mut budget))
+}
+
+/// [`command_reaches`] for one reading of a command, run from any of the folders in `from`.
+fn reading_reaches(command: &str, from: &[PathBuf], root: &Path, project: &Path, budget: &mut WildcardBudget) -> bool {
     let home = dirs::home_dir();
     let lands = |p: &Path| may_reach(root, p) && !really_inside(project, p);
     let words = shell_words_spoken(command);
@@ -682,10 +764,7 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
             }
         }
     }
-    let mut folders = vec![from.to_path_buf()];
-    // `shopt -s nocaseglob` (or `bash -O nocaseglob`) makes bash's wildcards ignore case.
-    let blind_case = command.to_ascii_lowercase().contains("nocaseglob");
-    let mut budget = WildcardBudget::new(blind_case);
+    let mut folders = from.to_vec();
     let mut i = 0;
     while let Some(token) = tokens.get(i) {
         i += 1;
@@ -725,7 +804,7 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
                 // The shell moves to what the wildcard matches, through any link it matches, so
                 // the paths after it are opened from there.
                 for folder in &before {
-                    match wildcard_folders(&folder.join(&*target), &mut budget) {
+                    match wildcard_folders(&folder.join(&*target), budget) {
                         Some(matched) => moved.extend(matched),
                         None => return true,
                     }
@@ -742,6 +821,15 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         }
     }
     if folders.iter().any(|f| lands(f)) {
+        return true;
+    }
+    // Quoted text with spaces may be a command for another shell, unless it is the path of
+    // something there (`'../orig copy/x'`), checked whole below; text with an operator or a new
+    // line is read as a command even then, since a folder can be made with a script's name. It is
+    // always shorter than `command`, which had the quotes too.
+    let is_path = |text: &str| !text.contains(COMMAND_BREAKS) && !text.contains('\n') && folders.iter().any(|f| f.join(text).exists());
+    let mut nested = words.iter().filter(|w| w.quoted && w.text.contains(char::is_whitespace) && !is_path(&w.text));
+    if nested.any(|w| reading_reaches(&w.text, &folders, root, project, budget)) {
         return true;
     }
     let roots: Vec<PathBuf> = std::iter::once(root.to_path_buf()).chain(crate::workspace::real_path(root)).collect();
@@ -770,8 +858,8 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
             if has_wildcard(&name) {
                 // By name, then on disk from the path as written, so a `..` after a wildcard
                 // is applied to what the wildcard matched.
-                resolve_as_opened(f, &name).is_some_and(|p| roots.iter().any(|r| glob_reaches(&p, r, project, blind_case)))
-                    || wildcard_opens(&f.join(&*name), &lands, &mut budget)
+                resolve_as_opened(f, &name).is_some_and(|p| roots.iter().any(|r| glob_reaches(&p, r, project, budget.blind_case)))
+                    || wildcard_opens(&f.join(&*name), &lands, budget)
             } else {
                 resolve_as_opened(f, &name).is_some_and(|p| lands(&p))
             }
@@ -1197,8 +1285,9 @@ fn brace_sequence(inside: &str, limit: usize) -> Option<Option<Vec<String>>> {
 
 /// A word with every brace group read as `*`, for a word whose expansion is past the word limit.
 /// A `*` matches only within one path part, so `None` when it can't stand in: the braces don't
-/// balance, or a group holds a separator (`/`, `\`) or a `..` that isn't a plain sequence (which
-/// could make a path that climbs, `{x,..}`).
+/// balance, a group holds a separator (`/`, `\`) or a `..` that isn't a plain sequence (which
+/// could make a path that climbs, `{x,..}`), or a part's groups and dots may add up to `..`
+/// (`{.,x}{.,y}`), which a `*` doesn't match.
 fn braces_as_wildcards(chars: &[char]) -> Option<String> {
     let mut depth = 0usize;
     for (i, c) in chars.iter().enumerate() {
@@ -1219,7 +1308,12 @@ fn braces_as_wildcards(chars: &[char]) -> Option<String> {
         return None;
     }
     let mut out = String::new();
-    let mut depth = 0usize;
+    // The path part being read outside braces, and the text of its groups.
+    let (mut literal, mut groups) = (String::new(), String::new());
+    let climbs = |literal: &str, groups: &str| {
+        let dots = |text: &str| !text.is_empty() && text.chars().all(|c| c == '.');
+        !groups.is_empty() && (literal == ".." || (matches!(literal, "" | ".") && groups.split([',', '{', '}']).any(dots)))
+    };
     for c in chars {
         match c {
             '{' => {
@@ -1227,13 +1321,25 @@ fn braces_as_wildcards(chars: &[char]) -> Option<String> {
                     out.push('*');
                 }
                 depth += 1;
+                groups.push('{');
             }
             '}' => depth = depth.saturating_sub(1),
-            c if depth == 0 => out.push(*c),
-            _ => {}
+            c if depth > 0 => groups.push(*c),
+            c => {
+                out.push(*c);
+                if matches!(c, '/' | '\\') {
+                    if climbs(&literal, &groups) {
+                        return None;
+                    }
+                    literal.clear();
+                    groups.clear();
+                } else {
+                    literal.push(*c);
+                }
+            }
         }
     }
-    Some(out)
+    (!climbs(&literal, &groups)).then_some(out)
 }
 
 /// A command word that moves the shell to another folder (bash, cmd and PowerShell spellings).
@@ -2804,6 +2910,11 @@ mod tests {
             format!("cat {up}/Some*/data.ini"),
             format!("cd {up} && grep -r speed ./So?e*"),
             format!("cd{up}/Some\\ Game && dir"),
+            // Quoted text that another shell runs, from where the command's own `cd` left it.
+            format!("powershell -Command \"Get-Content '{up}/Some Game/data.ini'\""),
+            format!("powershell -Command \"Get-Content \\\"{up}/Some Game/data.ini\\\"\""),
+            format!("cd {up} && sh -c 'cd \"Some Game\"; cat data.ini'"),
+            format!("pwsh -c \"Get-Content '{up}/So`me Game/data.ini'\""),
         ] {
             assert_eq!(refused(&command).as_deref(), Some(OFF_LIMITS), "{command}");
         }
@@ -2816,12 +2927,29 @@ mod tests {
             format!("cat '{up}/Some Game-copy/data.ini'"),
             format!("cd '{up}/Some Game-copy' && cat data.ini"),
             format!("cat {up}/Some?Game-*/x"),
+            "git commit -m 'Read ../capture first, then build'".to_string(),
+            "powershell -Command \"Get-Content 'src/main.rs'\"".to_string(),
         ] {
             assert_eq!(refused(&command), None, "{command}");
         }
         // Without a folder, a command runs in the project folder.
         let from_root = vec![".."; w.root.strip_prefix(dir.path()).unwrap().components().count()].join("/");
         assert!(off_limits(Some(&w), "Bash", &json!({"command": format!("cd '{from_root}/Some Game' && ls")})).is_some());
+        // A quoted path with a space isn't a command, though its first half is the original's path.
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["orig", "orig copy"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("x"), "x").unwrap();
+        }
+        let other = Workspace::create(&dir.path().join("p"), "g", "r", TargetRef::Local { path: dir.path().join("orig") }).unwrap();
+        for (path, open) in [("orig copy/x", true), ("orig/x", false)] {
+            let input = json!({"command": format!("cat '../../{path}'")});
+            assert_eq!(off_limits(Some(&other), "Bash", &input).is_none(), open, "{path}");
+        }
+        // A folder named like a script doesn't hide the script.
+        std::fs::create_dir_all(other.root.join("true; cd ..; cd ..; cat orig").join("x")).unwrap();
+        let input = json!({"command": "sh -c 'true; cd ..; cd ..; cat orig/x'"});
+        assert!(off_limits(Some(&other), "Bash", &input).is_some());
         // Deep mode doesn't run the Clean room check at all.
         let input = json!({"command": format!("cd '{up}/Some Game' && cat data.ini")});
         let approval =
@@ -2866,8 +2994,20 @@ mod tests {
         let app = w.app_dir();
         std::fs::create_dir_all(app.join("src")).unwrap();
         std::fs::write(app.join("src").join("main.rs"), "x").unwrap();
-        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).is_some();
+        // Refused for what it names, not for the link being there.
+        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).as_deref() == Some(OFF_LIMITS);
         assert!(!refused(r"type *.txt"), "no link yet");
+        let up = vec![".."; app.strip_prefix(dir.path()).unwrap().components().count()].join(r"\");
+        // cmd's `^`, also doubled for a second cmd, and what it splits words at.
+        for command in [
+            format!(r"type {up}\or^ig\secret.txt"),
+            format!(r"cmd /c type {up}\or^^ig\secret.txt"),
+            format!(r"type,{up}\orig\secret.txt"),
+            format!(r"echo it's & type {up}\orig\secret.txt"),
+            format!(r"type {}^\secret.txt", game.display().to_string().replace("orig", "o^rig")),
+        ] {
+            assert!(refused(&command), "{command}");
+        }
         let made =
             craft_anything_platform::process::Process::new("cmd").args(["/D", "/C", "mklink", "/J"]).args([app.join("lnk"), game.clone()]).run().unwrap();
         assert!(app.join("lnk").join("secret.txt").exists(), "{made:?}");
@@ -2887,6 +3027,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clean_room_runs_no_command_beside_a_link_into_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("orig");
+        let peer = dir.path().join("peer");
+        for folder in [&game, &peer] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let w = Workspace::create(&dir.path().join("projects"), "g", "Recreate this game", TargetRef::Local { path: game.clone() }).unwrap();
+        let app = w.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let why = || off_limits_from(Some(&w), "Bash", &json!({"command": "findstr /s . *.txt"}), Some(&app));
+        // Links elsewhere, and to nowhere, are fine.
+        if !link_dir(&peer, &app.join("peer")) || !link_dir(&dir.path().join("gone"), &app.join("gone")) {
+            return;
+        }
+        assert_eq!(why(), None);
+        let link = app.join("src").join("lnk");
+        assert!(link_dir(&game, &link));
+        assert!(why().is_some_and(|why| why.contains(&link.display().to_string())), "the refusal names the link");
+        // A link to a folder the original is in, and `app` itself being the link.
+        std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link)).unwrap();
+        assert_eq!(why(), None);
+        assert!(link_dir(dir.path(), &link));
+        assert!(why().is_some(), "a program walks down to the original");
+        std::fs::rename(&app, w.root.join("moved")).unwrap();
+        assert!(link_dir(&game, &app));
+        assert!(off_limits(Some(&w), "Bash", &json!({"command": "findstr /s . *.txt"})).is_some());
+    }
+
     #[cfg(unix)]
     #[test]
     fn clean_room_follows_what_a_wildcard_matches() {
@@ -2904,7 +3074,8 @@ mod tests {
         std::fs::write(app.join("src").join("main.rs"), "x").unwrap();
         // A link to a folder beside the original, not to the original itself.
         std::os::unix::fs::symlink(&peer, app.join("link")).unwrap();
-        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).is_some();
+        // Refused for what it names, not for the link being there.
+        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).as_deref() == Some(OFF_LIMITS);
         assert!(!refused("cat link/../orig-not-here"), "the link alone isn't the original");
         // A `cd` to a wildcard goes through the link it matches, so `..` lands beside it.
         assert!(refused("cd l* && cat ../orig/file"));
@@ -3018,6 +3189,11 @@ mod tests {
         }
         // Past the word limit a plain group is read as `*`; one a `*` can't stand in for is refused.
         assert_eq!(words("f{1..100000}").as_deref(), Some("f*"));
+        assert_eq!(words("{a.png,b}{1..300}.png/{1..2}").as_deref(), Some("**.png/*"));
+        // `..` may come from several groups, or from dots with empty groups between them.
+        for word in ["{.,x}{.,y}{,}{,}{,}{,}{,}{,}{,}/orig", ".{.,y}{1..300}", "{,}{,}{,}{,}{,}{,}{,}{,}{,}.{,}./orig"] {
+            assert_eq!(brace_words(word), None, "{word}");
+        }
         for word in ["{../orig/file,{1..300}}", "{x,..}{1..300}", "{a\\b,c}{1..300}", "a{b{1..300}", "{1..300}}x}"] {
             assert_eq!(brace_words(word), None, "{word}");
         }
@@ -3050,7 +3226,8 @@ mod tests {
         let app = w.app_dir();
         std::fs::create_dir_all(&app).unwrap();
         std::os::unix::fs::symlink(&game, app.join("link")).unwrap();
-        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).is_some();
+        // Refused for what it names, not for the link being there.
+        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).as_deref() == Some(OFF_LIMITS);
         assert!(refused("cat link/file"));
         assert!(refused("cd link && cat file"));
         assert!(refused("cat l\\ink/file"), "a POSIX shell drops the backslash");
