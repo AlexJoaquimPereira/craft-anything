@@ -5273,6 +5273,105 @@ fn a_leaving_refresh_refused_by_a_concurrent_change_prepares_again_outside_the_l
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
 }
 
+/// A note-relay error that ends the turn still publishes the finished tool's saved finding
+/// before returning, even when a busy session postponed the optimistic refresh.
+#[test]
+fn a_note_relay_error_still_publishes_the_leaving_refresh() {
+    use craft_anything_engine::project::Project;
+    use craft_anything_evidence::{Severity, Unknown};
+    use std::sync::mpsc;
+
+    struct ReleasingFailure {
+        release: mpsc::Sender<()>,
+        released: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TargetKind for ReleasingFailure {
+        fn id(&self) -> &'static str {
+            "releasing-failure"
+        }
+        fn words(&self) -> KindWords {
+            KindWords { button: "Open", icon: "play", ready: "Ready", change_hint: "Ask for a change" }
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            None
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "Rust"
+        }
+        fn goal(&self) -> &'static str {
+            "a build"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            Vec::new()
+        }
+        fn record_requests(&self, _: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+            assert!(!requests.is_empty());
+            self.release.send(()).unwrap();
+            self.released.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(ToolError::new(ErrorCode::FileError, "couldn't save the note language"))
+        }
+    }
+    struct FinishesOnce {
+        done: bool,
+    }
+    impl Conversation for FinishesOnce {
+        fn send(&mut self, _: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            if self.done {
+                return Vec::new();
+            }
+            self.done = true;
+            vec![AgentEvent::ToolFinished { call_id: "1".into(), tool: "build_file_write".into(), ok: true, summary: String::new(), evidence_id: None }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.done
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Site", "Build it", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = Unknown::new("Saved by the finished tool", "storage", Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (released_tx, released_rx) = mpsc::channel();
+    let engine = w.engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = engine.session();
+        locked_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(_held);
+        released_tx.send(()).unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    w.self_check = Some((Arc::new(ReleasingFailure { release: release_tx, released: Mutex::new(released_rx) }), 90.0));
+    let inbox = notes::notes_dir(&ws.inbox_dir());
+    let text = "Translate the site into German";
+    w.notes.lock().unwrap().push(Note {
+        id: 71,
+        text: text.into(),
+        shown: text.into(),
+        pictures: Vec::new(),
+        questions: Vec::new(),
+        added: std::time::SystemTime::now(),
+    });
+    notes::hand_over(&inbox, 71, text, None).unwrap();
+    assert_eq!(notes::claim(&inbox), [text]);
+    let error = w.converse_turn(&mut ws, &mut FinishesOnce { done: false }, "Carry on", false, false).unwrap_err();
+    holder.join().unwrap();
+    assert_eq!(error.code, ErrorCode::FileError);
+    assert_eq!(
+        w.engine.session().unknown(&unknown.id),
+        Some(&unknown),
+        "the leaving refresh published the finished tool's finding before the note error ended the turn"
+    );
+}
+
 /// A leaving refresh past its deadline leaves the finished tool's finding on disk for the next
 /// refresh instead of reading the project under the session lock.
 #[test]

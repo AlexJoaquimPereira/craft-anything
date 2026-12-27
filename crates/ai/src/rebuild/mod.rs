@@ -2386,7 +2386,15 @@ impl Worker {
                 }
             }
             self.relay_inbox();
-            self.relay_read_notes(ws)?;
+            if let Err(error) = self.relay_read_notes(ws) {
+                // Leaving before `TurnDone`: what the finished tools wrote still reaches the view
+                // before a note-relay error ends the turn.
+                if refresh {
+                    let until = Instant::now() + LEAVING_REFRESH_WAIT;
+                    refresh_before_leaving(&self.shown(), ws, &mut pending_refresh, until);
+                }
+                return Err(error);
+            }
             for line in newly_said(&ws.inbox_dir(), &mut said) {
                 self.emit(RunEvent::Step { step: Step::Build, text: line });
             }
