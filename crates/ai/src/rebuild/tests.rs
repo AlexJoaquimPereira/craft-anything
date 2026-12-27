@@ -5169,11 +5169,10 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
     assert!(ran, "it is checked again");
 }
 
-/// Repeated concurrent session changes can overtake every optimistic turn-end read; the final
-/// refresh falls back under the session lock so the turn doesn't finish with its saved finding
-/// missing from the open project.
+/// Repeated concurrent session changes can overtake every optimistic turn-end read; the refresh
+/// leaves the saved finding on disk for the next refresh instead of reading under the lock.
 #[test]
-fn a_contended_turn_end_refresh_falls_back_under_the_lock() {
+fn a_contended_turn_end_refresh_leaves_findings_for_later() {
     use craft_anything_engine::project::Project;
 
     let d = tempfile::tempdir().unwrap();
@@ -5188,6 +5187,8 @@ fn a_contended_turn_end_refresh_falls_back_under_the_lock() {
     refresh_investigation_with(&engine, &ws, move || {
         let _ = contender.session().project_mut();
     });
+    assert!(w.engine.session().unknown(&unknown.id).is_none(), "the contended turn-end refresh leaves the finding on disk");
+    refresh_investigation(&engine, &ws);
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
 }
 

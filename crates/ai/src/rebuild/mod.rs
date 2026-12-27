@@ -2601,8 +2601,8 @@ fn refresh_before_leaving_with(
 /// Read the investigation again after the builder's tools changed it; a view refresh, so a
 /// failure is only logged. File reads and hashing happen before taking the session lock, and
 /// another call changing the session meanwhile makes the refresh prepare again; after repeated
-/// contention it refreshes once under the session lock so a finished turn does not leave its
-/// saved findings unpublished.
+/// contention it leaves the saved findings on disk for the next refresh instead of reading under
+/// the session lock.
 fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
     refresh_investigation_with(engine, ws, || {});
 }
@@ -2628,14 +2628,7 @@ fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_pr
             return;
         }
     }
-    let target = ws.investigation_dir();
-    let mut session = engine.session();
-    let Some(project) = session.project.clone().filter(|project| project.root == target) else {
-        return;
-    };
-    if let Err(error) = session.open_project(project) {
-        log::warn!("Couldn't refresh the investigation: {}", error.message);
-    }
+    log::warn!("Left the investigation refresh for the next refresh: the session kept changing.");
 }
 
 /// What the tools working for the builder say that the feed hasn't shown yet (a decompile waiting
