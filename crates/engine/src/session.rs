@@ -103,8 +103,9 @@ pub struct Session {
     /// Bumped whenever project-backed session state changes, so a refresh prepared without the
     /// session lock can tell that its snapshot is stale before swapping it in.
     project_refresh_version: u64,
-    /// Bumped whenever targets are added, closed or selected, so ownership can tell a same-key
-    /// target replacement apart from routine metadata or record changes.
+    /// Bumped when targets are added, closed or selected, or a desktop detach is attempted, so
+    /// ownership can tell a same-key target replacement or unfinished desktop open apart from
+    /// routine metadata or record changes.
     target_generation: u64,
     /// Session-wide caches not tied to a target (device lists, browser connections…).
     pub ext: Extensions,
@@ -244,7 +245,8 @@ impl Session {
         self.project_refresh_version = self.project_refresh_version.wrapping_add(1);
     }
 
-    /// Record that the open target set or selection changed, even when its keys look the same.
+    /// Record that target ownership changed, even when its keys look the same or a detach attempt
+    /// leaves an already standalone or absent project in place.
     fn note_target_changed(&mut self) {
         self.target_generation = self.target_generation.wrapping_add(1);
     }
@@ -644,12 +646,16 @@ impl Session {
     }
 
     /// Detach the open project when it is a build workspace's `investigation.cany` store,
-    /// leaving standalone `.cany` projects untouched (#2341). Returns `true` if detached.
+    /// leaving standalone `.cany` projects untouched (#2341). Every attempt records a desktop
+    /// ownership change so a pending build attach yields before a following target open. Returns
+    /// `true` if detached.
     pub fn detach_workspace_investigation(&mut self) -> bool {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
+            self.note_target_changed();
             return false;
         };
         if !crate::workspace::is_workspace_investigation(&root) {
+            self.note_target_changed();
             return false;
         }
         self.close_project();

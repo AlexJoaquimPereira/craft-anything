@@ -1332,6 +1332,40 @@ mod tests {
         assert_eq!(session.target(&id).unwrap().target.raw.as_ref().map(|raw| raw.architecture.as_str()), Some("arm64"));
     }
 
+    /// Attach yields when a desktop detach attempt happens before the target open that follows,
+    /// even when no project was attached at the detach step.
+    #[test]
+    fn attaching_a_project_yields_to_a_detach_before_a_target_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = project::Project::create(&dir.path().join("build.cany"), "Build", project::Purpose::default()).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        let ownership = engine.attach_ownership();
+        let worker = engine.clone();
+        let mut injected = false;
+        let attached = engine
+            .open_project_inner(
+                build,
+                true,
+                Some(ownership.0),
+                move |_| {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    assert!(!worker.session().detach_workspace_investigation(), "no build project is attached yet");
+                },
+                || {},
+            )
+            .unwrap();
+        assert!(!attached, "a pending attach yields to the desktop detach attempt");
+        let mut session = engine.session();
+        assert!(session.project.is_none(), "the session stays free for the desktop target open");
+        let target = crate::target::Target::from_bytes(dir.path().join("independent.bin"), "independent.bin".into(), b"independent".to_vec());
+        let target_id = session.add_target(target);
+        assert_eq!(session.project_root(), None);
+        assert!(session.target(&target_id).is_some(), "the following target open stays outside any build project");
+    }
+
     /// Attach yields to targetless project switches and ignores failed target closes.
     #[test]
     fn attaching_a_project_yields_after_a_targetless_project_round_trip() {
