@@ -221,12 +221,14 @@ impl Engine {
     }
 
     /// Open `project` on this engine, reading and hashing its stored records outside the session
-    /// lock. The first attempt installs the supplied project metadata, including a saved
-    /// allow-list removal. If another call changes the session during a read, retries reload
-    /// metadata from disk and keep permissions only when the open same-root project changed them
-    /// meanwhile; the lock is taken only to snapshot what may be reused and to swap in the
-    /// prepared result. After repeated contention it falls back to opening under the lock so a
-    /// caller such as build attach is not failed by a busy project.
+    /// lock. The first attempt installs the supplied project metadata when it still matches
+    /// `project.toml`, including a saved allow-list removal; when saved metadata changed since
+    /// the snapshot was supplied, the current disk metadata wins. If another call changes the
+    /// session during a read, retries reload metadata from disk and keep permissions only when
+    /// the open same-root project changed them meanwhile. The lock is taken to snapshot what may
+    /// be reused, reload metadata on retries, and swap in the prepared result. After repeated
+    /// contention it falls back to opening under the lock so a caller such as build attach is not
+    /// failed by a busy project.
     pub fn open_project(&self, project: crate::project::Project) -> Result<(), ToolError> {
         self.open_project_observing(project, |_| {})
     }
@@ -242,14 +244,25 @@ impl Engine {
                 let session = self.session();
                 let seed = session.project_refresh_seed(&root);
                 let live = session.project.as_ref().map(|open| (crate::workspace::normalized(&open.root), open.meta.allowed_tools.clone()));
-                let mut snapshot = if attempt == 0 { project.clone() } else { crate::project::Project::open(&root).unwrap_or_else(|_| project.clone()) };
+                let mut snapshot = project.clone();
                 if attempt == 0 {
-                    initial_live = live.clone();
-                } else if let Some((live_root, live_tools)) = &live
-                    && *live_root == root_key
-                    && initial_live.as_ref().is_none_or(|(prev_root, prev_tools)| prev_root != live_root || prev_tools != live_tools)
-                {
-                    snapshot.meta.allowed_tools.clone_from(live_tools);
+                    initial_live = live;
+                    // The supplied snapshot may predate metadata saved by another call. Validate
+                    // it against project.toml under the seed lock; keep supplied metadata,
+                    // including a saved removal, when it still matches disk.
+                    if let Ok(current) = crate::project::Project::open(&root)
+                        && current.meta != snapshot.meta
+                    {
+                        snapshot = current;
+                    }
+                } else {
+                    snapshot = crate::project::Project::open(&root).unwrap_or(snapshot);
+                    if let Some((live_root, live_tools)) = &live
+                        && *live_root == root_key
+                        && initial_live.as_ref().is_none_or(|(prev_root, prev_tools)| prev_root != live_root || prev_tools != live_tools)
+                    {
+                        snapshot.meta.allowed_tools.clone_from(live_tools);
+                    }
                 }
                 (seed, snapshot)
             };
@@ -858,6 +871,31 @@ mod tests {
         let open = engine.session().project.clone().unwrap();
         assert_eq!(open.root, a.root);
         assert_eq!(open.meta.allowed_tools, ["disk_only"]);
+    }
+
+    #[test]
+    fn opening_a_project_uses_saved_metadata_over_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        let mut current = stale.clone();
+        current.meta.name = "Renamed on disk".into();
+        current.meta.allowed_tools.push("run_program".into());
+        current.save_meta().unwrap();
+        let engine = Engine::new(crate::testing::session());
+        engine.open_project(current.clone()).unwrap();
+
+        // A snapshot from before the saved grant can't overwrite current disk metadata.
+        engine.open_project(stale).unwrap();
+        assert_eq!(engine.session().project.clone().unwrap().meta, current.meta);
+
+        // The same check keeps a saved removal when a stale snapshot still grants the tool.
+        let stale_grant = current.clone();
+        current.meta.allowed_tools.clear();
+        current.save_meta().unwrap();
+        engine.open_project(stale_grant).unwrap();
+        let open = engine.session().project.clone().unwrap();
+        assert_eq!(open.meta, current.meta);
+        assert!(open.meta.allowed_tools.is_empty());
     }
 
     #[test]

@@ -41,7 +41,12 @@ impl SharedConversation {
                     let mut refresh_warned = false;
                     loop {
                         match requests.recv_timeout(Duration::from_millis(25)) {
-                            Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                            Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                                if refresh_pending {
+                                    finish_pending_refresh(&engine);
+                                }
+                                break;
+                            }
                             Ok(Command::Send(text)) => {
                                 let _ = output.send(AgentEvent::Status { text: "Preparing the shared investigation...".into() });
                                 match prepare(&engine, &keys, &entry, beginner, detach_workspace) {
@@ -138,6 +143,17 @@ impl SharedConversation {
             })
             .map_err(|error| ToolError::internal(format!("Couldn't start the investigation worker: {error}")))?;
         Ok(Self { commands, events, report, busy, session })
+    }
+}
+
+/// Publish a refresh still pending when the shared chat closes: the worker is the only retry
+/// owner left after the desktop drops the conversation, so finish once under the session lock
+/// instead of abandoning findings saved by the finished turn.
+fn finish_pending_refresh(engine: &Engine) {
+    let mut session = engine.session();
+    let Some(project) = session.project.clone() else { return };
+    if let Err(error) = session.open_project(project) {
+        log::warn!("Couldn't refresh the shared investigation: {}", error.message);
     }
 }
 
@@ -261,6 +277,72 @@ mod tests {
         let refreshed = prepare(&engine, &keys, &entry, false, false).unwrap();
         assert_eq!(refreshed.options.cli_context, Some(crate::config::CliContext::Long));
         assert_eq!(refreshed.options.cli_reasoning_effort, Some(crate::config::CliReasoningEffort::Max));
+    }
+
+    /// Dropping the shared chat reaches the worker before its pending refresh can run. The
+    /// worker must publish that refresh under the lock so the finished turn's finding isn't lost
+    /// from the open view when the desktop switches backends.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_shared_chat_publishes_a_pending_refresh() {
+        use craft_anything_engine::project::{Project, Purpose};
+        use craft_anything_evidence::{Severity, Unknown};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let started = data.join("started");
+        let go = data.join("go");
+        let program = data.join("agent");
+        let script = format!("#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho done\n", started.display(), go.display());
+        std::fs::write(&program, &script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = std::sync::Arc::new(Engine::new(craft_anything_engine::Session::isolated(directory.path())));
+        let project = Project::create(&data.join("chat.cany"), "Chat", Purpose::default()).unwrap();
+        engine.open_project(project.clone()).unwrap();
+        let unknown = Unknown::new("Saved during the shared turn", "storage", Severity::Medium);
+        project.store_unknown(&unknown).unwrap();
+
+        let entry = BackendEntry {
+            config: BackendConfig { name: "Echo".into(), kind: BackendKind::AgentCli, model: "echo".into(), base_url: None, ssh_host: None, enabled: true },
+            options: BackendOptions { command: Some(program.display().to_string()), ..Default::default() },
+        };
+        let keys = crate::KeyStore::file_only(data.join("keys.toml"));
+        let mut chat = SharedConversation::new(engine.clone(), keys, entry, true, false).unwrap();
+        chat.send("hello");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.is_file() {
+            assert!(Instant::now() < deadline, "the stand-in agent never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hold the session while the turn ends: its refresh stays pending and TurnDone is
+        // forwarded. Dropping the conversation must still publish the saved finding.
+        let held = engine.session();
+        std::fs::write(&go, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            done = chat.poll().iter().any(|event| matches!(event, AgentEvent::TurnDone { .. }));
+            if !done {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(done, "the shared turn did not finish");
+        drop(chat);
+        drop(held);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if engine.session().unknown(&unknown.id).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the closing shared chat abandoned its pending refresh");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// #2341: a chat explicitly started against project A's `investigation.cany` (`detach = false`,

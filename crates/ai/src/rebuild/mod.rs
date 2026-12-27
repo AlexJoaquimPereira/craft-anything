@@ -2370,37 +2370,7 @@ impl Worker {
                 // but a stop never waits long on a tool that holds the session (#1746 review).
                 if refresh {
                     let until = Instant::now() + LEAVING_REFRESH_WAIT;
-                    // A read already under way finishes before the deadline is checked; the
-                    // deadline still bounds waiting on another tool's session lock, as before.
-                    loop {
-                        if pending_refresh.is_none() {
-                            match refresh_start(&self.shown(), ws, true) {
-                                RefreshStart::NotOpen => break,
-                                RefreshStart::Busy => {}
-                                RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
-                                    Ok(prepared) => pending_refresh = Some(PendingRefresh { seed, prepared }),
-                                    Err(error) => {
-                                        log::warn!("Couldn't refresh the investigation: {}", error.message);
-                                        break;
-                                    }
-                                },
-                            }
-                        }
-                        if let Some(pending) = pending_refresh.take() {
-                            if let Some(mut session) = self.shown().try_session() {
-                                if session.apply_project_refresh(pending.prepared, &pending.seed) {
-                                    break;
-                                }
-                            } else {
-                                pending_refresh = Some(pending);
-                            }
-                        }
-                        if Instant::now() >= until {
-                            log::warn!("Left without refreshing the investigation: another tool still holds the session.");
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
+                    refresh_before_leaving(&self.shown(), ws, &mut pending_refresh, until);
                 }
                 return Err(error);
             }
@@ -2537,6 +2507,64 @@ fn refresh_start(engine: &Arc<Engine>, ws: &Workspace, nonblocking: bool) -> Ref
     };
     let seed = session.project_refresh_seed(&target);
     RefreshStart::Ready(Box::new(seed), project)
+}
+
+/// Publish finished-tool findings while a turn leaves before `TurnDone`. Wait at most until
+/// `until` for a free session, but once the session lock is acquired, finish a refused prepared
+/// refresh under it so another call's change cannot drop the saved findings.
+fn refresh_before_leaving(engine: &Arc<Engine>, ws: &Workspace, pending_refresh: &mut Option<PendingRefresh>, until: Instant) {
+    refresh_before_leaving_with(engine, ws, pending_refresh, until, || {});
+}
+
+/// The loop behind [`refresh_before_leaving`] with a hook after each optimistic read, so a test
+/// can invalidate the prepared snapshot before its apply.
+fn refresh_before_leaving_with(
+    engine: &Arc<Engine>,
+    ws: &Workspace,
+    pending_refresh: &mut Option<PendingRefresh>,
+    until: Instant,
+    mut after_prepare: impl FnMut(),
+) {
+    let target = ws.investigation_dir();
+    loop {
+        if pending_refresh.is_none() {
+            match refresh_start(engine, ws, true) {
+                RefreshStart::NotOpen => break,
+                RefreshStart::Busy => {}
+                RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
+                    Ok(prepared) => {
+                        after_prepare();
+                        *pending_refresh = Some(PendingRefresh { seed, prepared });
+                    }
+                    Err(error) => {
+                        log::warn!("Couldn't refresh the investigation: {}", error.message);
+                        break;
+                    }
+                },
+            }
+        }
+        if let Some(pending) = pending_refresh.take() {
+            if let Some(mut session) = engine.try_session() {
+                if session.apply_project_refresh(pending.prepared, &pending.seed) {
+                    break;
+                }
+                // The session changed while files were read, but it is ours now: publish under
+                // this hold instead of letting the leaving deadline drop the saved findings.
+                if let Some(current) = session.project.clone().filter(|project| project.root == target)
+                    && let Err(error) = session.open_project(current)
+                {
+                    log::warn!("Couldn't refresh the investigation: {}", error.message);
+                }
+                break;
+            }
+            *pending_refresh = Some(pending);
+        }
+        if Instant::now() >= until {
+            log::warn!("Left without refreshing the investigation: another tool still holds the session.");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Read the investigation again after the builder's tools changed it; a view refresh, so a

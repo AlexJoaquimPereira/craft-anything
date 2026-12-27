@@ -5183,6 +5183,29 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
     assert_eq!(w.engine.session().unknowns().count(), 1, "the view has what the finished tool wrote");
 }
 
+/// A tracked same-project change can invalidate the leaving refresh's prepared snapshot after
+/// the lock is acquired. If the deadline has elapsed, publish under that lock instead of
+/// leaving the finished tool's saved finding out of the open view.
+#[test]
+fn a_leaving_refresh_refused_by_a_concurrent_change_publishes_under_the_lock() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved as the turn left", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let contender = engine.clone();
+    let mut pending = None;
+    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), move || {
+        let _ = contender.session().project_mut();
+    });
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
 /// #1746 review: a stop isn't held up by a tool that keeps the session for longer, as a decompile
 /// waiting on Ghidra can; the view's refresh is given up.
 #[test]
