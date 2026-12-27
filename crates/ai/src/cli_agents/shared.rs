@@ -13,6 +13,11 @@ enum Command {
     Quit,
 }
 
+#[cfg(test)]
+static REFRESH_PENDING_SIGNAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static QUIT_FINISH_SIGNAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) struct SharedConversation {
     commands: Sender<Command>,
     events: Receiver<AgentEvent>,
@@ -39,11 +44,16 @@ impl SharedConversation {
                     let mut context: Option<Value> = None;
                     let mut refresh_pending = false;
                     let mut refresh_warned = false;
+                    let mut refresh_root: Option<std::path::PathBuf> = None;
+                    let mut active_project: Option<std::path::PathBuf> = None;
+                    let mut held_events: Vec<AgentEvent> = Vec::new();
                     loop {
                         match requests.recv_timeout(Duration::from_millis(25)) {
                             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
                                 if refresh_pending {
-                                    finish_pending_refresh(&engine);
+                                    #[cfg(test)]
+                                    QUIT_FINISH_SIGNAL.fetch_add(1, Ordering::SeqCst);
+                                    finish_pending_refresh(&engine, refresh_root.as_deref());
                                 }
                                 break;
                             }
@@ -51,6 +61,7 @@ impl SharedConversation {
                                 let _ = output.send(AgentEvent::Status { text: "Preparing the shared investigation...".into() });
                                 match prepare(&engine, &keys, &entry, beginner, detach_workspace) {
                                     Ok(mut spec) => {
+                                        active_project = spec.project.clone();
                                         let next = json!({"project": spec.project, "targets": spec.targets, "deep": spec.deep, "options": spec.options});
                                         if context.as_ref() != Some(&next) {
                                             if continues(context.as_ref(), &next) {
@@ -95,33 +106,56 @@ impl SharedConversation {
                         if events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. })) {
                             refresh_pending = true;
                             refresh_warned = false;
+                            if refresh_root.is_none() {
+                                refresh_root = active_project.clone();
+                            }
+                            #[cfg(test)]
+                            REFRESH_PENDING_SIGNAL.fetch_add(1, Ordering::SeqCst);
                         }
                         if refresh_pending {
+                            let root = refresh_root.clone().or_else(|| active_project.clone());
+                            refresh_root = root.clone();
                             // Non-blocking on the session lock; when it is free this attempt
                             // still finishes its one project read before commands are handled.
-                            match engine.try_refresh_open_project() {
-                                Ok(()) => refresh_pending = false,
-                                Err(error) if error.code == craft_anything_evidence::ErrorCode::TimedOut => {
+                            match root.as_deref().map(|root| engine.try_refresh_open_project_at(root)) {
+                                Some(Ok(true)) | Some(Ok(false)) => {
+                                    refresh_pending = false;
+                                    refresh_root = None;
+                                }
+                                Some(Err(error)) if error.code == craft_anything_evidence::ErrorCode::TimedOut => {
                                     if !refresh_warned {
                                         log::warn!("Couldn't refresh the shared investigation yet: {}", error.message);
                                         refresh_warned = true;
                                     }
                                 }
-                                Err(error) => {
+                                Some(Err(error)) => {
                                     refresh_pending = false;
-                                    let _ = output.send(AgentEvent::Error {
+                                    refresh_root = None;
+                                    held_events.push(AgentEvent::Error {
                                         message: format!("Couldn't refresh the shared investigation: {}", error.message),
                                         remediation: error.remediation,
                                         log: None,
                                     });
                                 }
+                                None => {
+                                    refresh_pending = false;
+                                    refresh_root = None;
+                                }
                             }
                         }
                         *saved_session.lock().unwrap_or_else(PoisonError::into_inner) = conversation.session_id();
-                        for event in events {
-                            let _ = output.send(event);
+                        // Hold the events with a pending refresh so a tool card or completion
+                        // can't show before the findings saved by that turn are published.
+                        if refresh_pending {
+                            held_events.extend(events);
+                        } else {
+                            let mut outgoing = std::mem::take(&mut held_events);
+                            outgoing.extend(events);
+                            for event in outgoing {
+                                let _ = output.send(event);
+                            }
                         }
-                        working.store(conversation.is_busy(), Ordering::SeqCst);
+                        working.store(conversation.is_busy() || !held_events.is_empty() || refresh_pending, Ordering::SeqCst);
                     }
                 }));
                 if result.is_err() {
@@ -148,9 +182,14 @@ impl SharedConversation {
 
 /// Publish a refresh still pending when the shared chat closes: the worker is the only retry
 /// owner left after the desktop drops the conversation, so finish once under the session lock
-/// instead of abandoning findings saved by the finished turn.
-fn finish_pending_refresh(engine: &Engine) {
+/// only while the target project is still open, never reading a successor project's files.
+fn finish_pending_refresh(engine: &Engine, root: Option<&std::path::Path>) {
+    let Some(root) = root else { return };
+    let target = craft_anything_engine::workspace::normalized(root);
     let mut session = engine.session();
+    if session.project.as_ref().is_none_or(|project| craft_anything_engine::workspace::normalized(&project.root) != target) {
+        return;
+    }
     let Some(project) = session.project.clone() else { return };
     if let Err(error) = session.open_project(project) {
         log::warn!("Couldn't refresh the shared investigation: {}", error.message);
@@ -279,16 +318,30 @@ mod tests {
         assert_eq!(refreshed.options.cli_reasoning_effort, Some(crate::config::CliReasoningEffort::Max));
     }
 
-    /// Dropping the shared chat reaches the worker before its pending refresh can run. The
-    /// worker must publish that refresh under the lock so the finished turn's finding isn't lost
-    /// from the open view when the desktop switches backends.
     #[cfg(unix)]
-    #[test]
-    fn closing_a_shared_chat_publishes_a_pending_refresh() {
+    struct GatedSharedChat {
+        _directory: tempfile::TempDir,
+        engine: std::sync::Arc<Engine>,
+        unknown: craft_anything_evidence::Unknown,
+        chat: Option<SharedConversation>,
+        go: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn wait_for(mut ready: impl FnMut() -> bool, message: &str) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{message}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn gated_shared_chat() -> GatedSharedChat {
         use craft_anything_engine::project::{Project, Purpose};
         use craft_anything_evidence::{Severity, Unknown};
         use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("data");
@@ -313,36 +366,91 @@ mod tests {
         let keys = crate::KeyStore::file_only(data.join("keys.toml"));
         let mut chat = SharedConversation::new(engine.clone(), keys, entry, true, false).unwrap();
         chat.send("hello");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !started.is_file() {
-            assert!(Instant::now() < deadline, "the stand-in agent never started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for(|| started.is_file(), "the stand-in agent never started");
+        GatedSharedChat { _directory: directory, engine, unknown, chat: Some(chat), go }
+    }
 
-        // Hold the session while the turn ends: its refresh stays pending and TurnDone is
-        // forwarded. Dropping the conversation must still publish the saved finding.
+    #[cfg(unix)]
+    static SHARED_CHAT_SIGNAL_TESTS: craft_anything_platform::sync::Mutex<()> = craft_anything_platform::sync::Mutex::new(());
+
+    /// A turn's completion and tool events wait until the turn's investigation refresh has
+    /// published its saved findings, so the desktop can't show an answer or tool card without
+    /// the records saved by that turn.
+    #[cfg(unix)]
+    #[test]
+    fn shared_turn_events_wait_for_the_pending_refresh() {
+        use std::sync::atomic::Ordering;
+
+        let _serial = SHARED_CHAT_SIGNAL_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut fixture = gated_shared_chat();
+        let engine = fixture.engine.clone();
+        let unknown_id = fixture.unknown.id.clone();
+        let before = REFRESH_PENDING_SIGNAL.load(Ordering::SeqCst);
+
         let held = engine.session();
-        std::fs::write(&go, b"").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut done = false;
-        while Instant::now() < deadline && !done {
-            done = chat.poll().iter().any(|event| matches!(event, AgentEvent::TurnDone { .. }));
-            if !done {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        assert!(done, "the shared turn did not finish");
-        drop(chat);
+        std::fs::write(&fixture.go, b"").unwrap();
+        wait_for(|| REFRESH_PENDING_SIGNAL.load(Ordering::SeqCst) > before, "the worker did not notice the finished turn");
+        let mut seen = fixture.chat.as_mut().unwrap().poll();
+        assert!(!seen.iter().any(|event| matches!(event, AgentEvent::TurnDone { .. })), "completion arrived before the pending refresh could publish");
         drop(held);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if engine.session().unknown(&unknown.id).is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the closing shared chat abandoned its pending refresh");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for(
+            || {
+                seen.extend(fixture.chat.as_mut().unwrap().poll());
+                seen.iter().any(|event| matches!(event, AgentEvent::TurnDone { .. }))
+            },
+            "completion was not delivered after the session became free",
+        );
+        assert!(engine.session().unknown(&unknown_id).is_some(), "the saved finding is published before completion");
+    }
+
+    /// Dropping the shared chat reaches the worker before its pending refresh can run. The
+    /// worker must consume Quit while the refresh is still pending and publish under the lock
+    /// once it is free, instead of relying on a retry that clears the pending flag first.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_shared_chat_publishes_a_pending_refresh() {
+        use std::sync::atomic::Ordering;
+
+        let _serial = SHARED_CHAT_SIGNAL_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut fixture = gated_shared_chat();
+        let engine = fixture.engine.clone();
+        let unknown_id = fixture.unknown.id.clone();
+        let pending_before = REFRESH_PENDING_SIGNAL.load(Ordering::SeqCst);
+        let finishes_before = QUIT_FINISH_SIGNAL.load(Ordering::SeqCst);
+
+        let held = engine.session();
+        std::fs::write(&fixture.go, b"").unwrap();
+        wait_for(|| REFRESH_PENDING_SIGNAL.load(Ordering::SeqCst) > pending_before, "the worker did not notice the finished turn");
+        drop(fixture.chat.take());
+        wait_for(|| QUIT_FINISH_SIGNAL.load(Ordering::SeqCst) > finishes_before, "the worker did not consume Quit with a pending refresh");
+        drop(held);
+
+        wait_for(|| engine.session().unknown(&unknown_id).is_some(), "the closing shared chat abandoned its pending refresh");
+    }
+
+    /// Closing a pending chat refresh must not touch a successor project that became open
+    /// after the completed chat's turn.
+    #[test]
+    fn closing_a_shared_chat_does_not_refresh_a_successor_project() {
+        use craft_anything_engine::project::{Project, Purpose};
+        use craft_anything_evidence::{Severity, Unknown};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(craft_anything_engine::Session::isolated(dir.path()));
+        let chat_project = Project::create(&dir.path().join("chat.cany"), "Chat", Purpose::default()).unwrap();
+        engine.open_project(chat_project.clone()).unwrap();
+        let successor = Project::create(&dir.path().join("successor.cany"), "Successor", Purpose::default()).unwrap();
+        engine.open_project(successor.clone()).unwrap();
+        let unknown = Unknown::new("Saved in the chat turn", "storage", Severity::Medium);
+        chat_project.store_unknown(&unknown).unwrap();
+        let successor_unknown = Unknown::new("Saved in the successor", "storage", Severity::Medium);
+        successor.store_unknown(&successor_unknown).unwrap();
+
+        finish_pending_refresh(&engine, Some(&chat_project.root));
+        let session = engine.session();
+        assert_eq!(session.project_root(), Some(successor.root.clone()));
+        assert!(session.unknown(&successor_unknown.id).is_none(), "the successor project's files must not be read");
     }
 
     /// #2341: a chat explicitly started against project A's `investigation.cany` (`detach = false`,

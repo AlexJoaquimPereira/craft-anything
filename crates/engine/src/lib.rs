@@ -324,6 +324,26 @@ impl Engine {
         if session.apply_project_refresh(prepared, &seed) { Ok(()) } else { Err(project_refresh_busy()) }
     }
 
+    /// One non-blocking refresh attempt only while `root` is still the open project. Returns
+    /// `false` without touching the session when another project (or none) is open, leaving the
+    /// target's findings on disk for when it is opened again.
+    pub fn try_refresh_open_project_at(&self, root: &std::path::Path) -> Result<bool, ToolError> {
+        let root = crate::workspace::normalized(root);
+        let (seed, project) = {
+            let Some(session) = self.try_session() else { return Err(project_refresh_busy()) };
+            match &session.project {
+                Some(project) if crate::workspace::normalized(&project.root) == root => (session.project_refresh_seed(&project.root), project.clone()),
+                _ => return Ok(false),
+            }
+        };
+        let prepared = crate::session::PreparedProjectRefresh::read(project, &seed)?;
+        let Some(mut session) = self.try_session() else { return Err(project_refresh_busy()) };
+        if session.project.as_ref().is_none_or(|project| crate::workspace::normalized(&project.root) != root) {
+            return Ok(false);
+        }
+        if session.apply_project_refresh(prepared, &seed) { Ok(true) } else { Err(project_refresh_busy()) }
+    }
+
     /// Load the asset keys this engine and the runs beside it spend from, and use them in
     /// `session` (this engine's, which the caller holds). Loads take turns, so keys read before a
     /// change can't land after it; tool calls don't wait for `read` (the keychain can be slow).

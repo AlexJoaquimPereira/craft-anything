@@ -376,6 +376,29 @@ fn try_refresh_open_project_returns_while_another_thread_holds_the_session() {
 }
 
 #[test]
+fn try_refresh_open_project_at_ignores_another_open_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = project(&dir.path().join("a.cany"));
+    let b = project(&dir.path().join("b.cany"));
+    let engine = Engine::new(Session::isolated(dir.path()));
+    engine.open_project(a.clone()).unwrap();
+    let in_a = evidence(0, 32);
+    let in_b = evidence(1, 32);
+    a.store_evidence(&in_a).unwrap();
+    b.store_evidence(&in_b).unwrap();
+
+    assert!(!engine.try_refresh_open_project_at(&b.root).unwrap());
+    let session = engine.session();
+    assert_eq!(session.project_root(), Some(a.root.clone()));
+    assert!(session.evidence(&in_a.id).is_none());
+    assert!(session.evidence(&in_b.id).is_none());
+    drop(session);
+
+    assert!(engine.try_refresh_open_project_at(&a.root).unwrap());
+    assert_eq!(engine.session().evidence(&in_a.id), Some(&in_a));
+}
+
+#[test]
 fn engine_open_and_refresh_keep_the_project_current() {
     let dir = tempfile::tempdir().unwrap();
     let project = project(&dir.path().join("project.cany"));
