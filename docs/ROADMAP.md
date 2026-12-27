@@ -1599,10 +1599,11 @@ Owner: open · Status: in progress
       after the review of #2211 (the item below).
       — claimed: Afloat16, branch refactor/r2.2-incremental-investigation-refresh
 - [x] Read current investigation and evidence records outside the caller's session lock in the
-      normal path, taking the lock only to snapshot reuse state and swap in what changed; a
-      prepared refresh is refused when the session or project metadata changes meanwhile (review
-      of #2211). Opening a project, the shared chat and the worker's build steps use the
-      two-phase refresh; repeated contention falls back to an under-lock open for project attach.
+      normal path, taking the lock to snapshot reuse state, check project metadata on open, and
+      swap in what changed; a prepared refresh is refused when the session or project metadata
+      changes meanwhile (review of #2211). Opening a project, the shared chat and the worker's
+      build steps use the two-phase refresh; repeated contention falls back to an under-lock open
+      for project attach.
       — claimed: AlexJoaquimPereira, branch refactor/r2.2-refresh-outside-lock
 - [x] Offer OpenCode locally and over SSH with its own visible chat models and supported thinking
       depths (Low, Medium, High, Xhigh, Max) in settings and headless clients. Choices are validated
