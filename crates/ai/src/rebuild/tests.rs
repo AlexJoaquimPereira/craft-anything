@@ -3929,9 +3929,10 @@ fn a_saved_asset_key_gets_an_api_builders_tool_past_the_key_check() {
     assert!(worker.assets, "the brief and the tools go by the same read");
 }
 
-/// A build attach whose second open fails does not leave the app pointing at the build.
+/// A failed app-side attach keeps the app's previous session while the build continues on its
+/// own verified project.
 #[test]
-fn a_failed_build_attach_leaves_the_app_project_and_targets_unchanged() {
+fn a_failed_desktop_attach_leaves_the_app_and_continues_the_build() {
     use craft_anything_engine::project::{Project, Purpose};
     use craft_anything_engine::target::Target;
 
@@ -3945,12 +3946,15 @@ fn a_failed_build_attach_leaves_the_app_project_and_targets_unchanged() {
     let mut worker = check_worker(&ws, false);
     worker.engine = app.for_a_run(craft_anything_engine::testing::session);
     let investigation = ws.investigation_dir();
-    let error =
-        worker.attach_with(&ws, move || std::fs::rename(investigation.join("project.toml"), investigation.join("project.toml.bak")).unwrap()).unwrap_err();
-    assert_eq!(error.code, ErrorCode::NotFound);
-    let session = app.session();
-    assert_eq!(session.project.as_ref().map(|project| project.root.clone()), Some(existing.root.clone()), "the app keeps its previous project");
-    assert!(session.target(&target_id).is_some(), "the app keeps its previous target");
+    worker.attach_with(&ws, move || std::fs::rename(investigation.join("project.toml"), investigation.join("project.toml.bak")).unwrap()).unwrap();
+    {
+        let session = app.session();
+        assert_eq!(session.project.as_ref().map(|project| project.root.clone()), Some(existing.root.clone()), "the app keeps its previous project");
+        assert!(session.target(&target_id).is_some(), "the app keeps its previous target");
+    }
+    let run = worker.engine.session();
+    assert_eq!(run.project_root(), Some(ws.investigation_dir()), "the build keeps its verified investigation");
+    assert!(run.ext.get::<InboxDir>().is_some(), "the build installs its inbox");
 }
 
 /// A desktop action after the build's own project read yields the app session instead of

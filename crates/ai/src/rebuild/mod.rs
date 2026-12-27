@@ -984,6 +984,8 @@ impl Worker {
 
     /// The body of [`Worker::attach`], with a hook between opening the run's own project and the
     /// app's shared project so a test can fail the second open or interleave a desktop action.
+    /// The app-side open is best-effort: when it fails, the app keeps its previous session and the
+    /// run continues on the project its own engine already verified.
     fn attach_with(&self, ws: &Workspace, after_run_open: impl FnOnce()) -> Result<(), ToolError> {
         let app = self.engine.app();
         let ownership = app.as_ref().map(|app| app.attach_ownership());
@@ -997,15 +999,20 @@ impl Worker {
             // Yield the app session when a desktop action (detach, project switch or target
             // change) happened since the ownership snapshot before the attached files were read;
             // the run still has its own.
-            let _ = app.open_project_for_attach(project, ownership)?;
-            // The app-side open may have reloaded metadata saved while it read (such as a new
-            // permission); give this run engine the same current metadata when it is readable.
-            if let Ok(latest) = Project::open(&dir) {
-                let mut session = self.engine.session();
-                let same_project = session.project.as_ref().is_some_and(|open| open.root == dir);
-                if same_project && let Some(open) = session.project_mut() {
-                    open.meta = latest.meta;
+            match app.open_project_for_attach(project, ownership) {
+                Ok(_) => {
+                    // The app-side open may have reloaded metadata saved while it read (such as a
+                    // new permission); give this run engine the same current metadata when it is
+                    // readable.
+                    if let Ok(latest) = Project::open(&dir) {
+                        let mut session = self.engine.session();
+                        let same_project = session.project.as_ref().is_some_and(|open| open.root == dir);
+                        if same_project && let Some(open) = session.project_mut() {
+                            open.meta = latest.meta;
+                        }
+                    }
                 }
+                Err(error) => log::warn!("Couldn't show the build's investigation in the app: {}", error.message),
             }
         }
         self.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
