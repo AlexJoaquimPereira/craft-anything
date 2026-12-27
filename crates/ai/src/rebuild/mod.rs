@@ -996,6 +996,7 @@ impl Worker {
         self.engine.open_project(project.clone())?;
         after_run_open();
         if let (Some(app), Some(ownership)) = (app, ownership) {
+            self.sync_desktop_metadata(&app, &dir);
             // Yield the app session when a desktop action (detach, project switch or target
             // change) happened since the ownership snapshot before the attached files were read;
             // the run still has its own.
@@ -1017,6 +1018,23 @@ impl Worker {
         }
         self.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         Ok(())
+    }
+
+    /// Keep the app's open copy of the build project on the saved metadata before asking it to
+    /// open the build view, so a refused or failed view update cannot leave removed tool grants
+    /// that desktop calls or this run's `follow` would keep honoring.
+    fn sync_desktop_metadata(&self, app: &Engine, dir: &Path) {
+        let run_meta = {
+            let session = self.engine.session();
+            session.project.as_ref().filter(|project| project.root == dir).map(|project| project.meta.clone())
+        };
+        let mut session = app.session();
+        let Some(meta) = Project::open(dir).ok().map(|project| project.meta).or(run_meta) else { return };
+        if session.project.as_ref().is_some_and(|project| project.root == dir && project.meta != meta)
+            && let Some(open) = session.project_mut()
+        {
+            open.meta = meta;
+        }
     }
 
     /// The prompt for notes the person added while the agent worked, if there are any, and the

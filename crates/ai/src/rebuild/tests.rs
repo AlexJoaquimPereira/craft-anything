@@ -3957,6 +3957,62 @@ fn a_failed_desktop_attach_leaves_the_app_and_continues_the_build() {
     assert!(run.ext.get::<InboxDir>().is_some(), "the build installs its inbox");
 }
 
+/// A refused or failed desktop view update still drops a saved tool removal from the app's open
+/// copy of the project, so neither desktop calls nor the run's follow keep the stale grant.
+#[test]
+fn a_yielded_or_failed_desktop_attach_withdraws_stale_tool_permission() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::Target;
+
+    for metadata_error in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+        let investigation = ws.investigation_dir();
+        let mut project = Project::create(&investigation, "B", Purpose::default()).unwrap();
+        project.meta.allowed_tools.push("project_play".into());
+        project.save_meta().unwrap();
+        let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+        app.session().open_project(project).unwrap();
+        let mut removed = Project::open(&investigation).unwrap();
+        removed.meta.allowed_tools.clear();
+        removed.save_meta().unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+        let hook_dir = investigation.clone();
+        let desktop = app.clone();
+        let target = Target::from_bytes(dir.path().join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+        worker
+            .attach_with(&ws, move || {
+                if metadata_error {
+                    std::fs::rename(hook_dir.join("project.toml"), hook_dir.join("project.toml.bak")).unwrap();
+                } else {
+                    desktop.session().add_target(target);
+                }
+            })
+            .unwrap();
+        let app_session = app.session();
+        assert_eq!(app_session.project_root(), Some(ws.investigation_dir()));
+        assert!(
+            app_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(),
+            "the desktop's open copy drops the saved removal even when its view update is refused or fails"
+        );
+        drop(app_session);
+        let run_session = worker.engine.session();
+        assert!(run_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(), "the run keeps the saved removal");
+        drop(run_session);
+        assert_eq!(
+            app.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+            ErrorCode::ConsentRequired,
+            "desktop calls no longer honor the removed grant"
+        );
+        assert_eq!(
+            worker.engine.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+            ErrorCode::ConsentRequired,
+            "following the desktop no longer re-grants the removed permission to the run"
+        );
+    }
+}
+
 /// A desktop action after the build's own project read yields the app session instead of
 /// overwriting the desktop's newer target.
 #[test]
