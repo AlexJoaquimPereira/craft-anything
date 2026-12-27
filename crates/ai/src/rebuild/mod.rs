@@ -979,19 +979,35 @@ impl Worker {
     /// a run in that session does. Not its inbox: none of this run's tools ask there, and a run
     /// working in the app's session beside it would post its questions to this project (#943).
     fn attach(&self, ws: &Workspace) -> Result<(), ToolError> {
+        self.attach_with(ws, || {})
+    }
+
+    /// The body of [`Worker::attach`], with a hook between opening the run's own project and the
+    /// app's shared project so a test can fail the second open or interleave a desktop action.
+    fn attach_with(&self, ws: &Workspace, after_run_open: impl FnOnce()) -> Result<(), ToolError> {
+        let app = self.engine.app();
+        let ownership = app.as_ref().map(|app| app.attach_ownership());
         let dir = ws.investigation_dir();
-        let mut project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
-        if let Some(app) = self.engine.app() {
-            // Yield the app session when a newer desktop action (detach, project switch or target
-            // change) happened while the attached files were read; the run still has its own.
-            let _ = app.open_project_for_attach(project.clone())?;
+        let project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
+        // Open the run's own project first: a build whose open fails must not leave the app
+        // pointing at its investigation.
+        self.engine.open_project(project.clone())?;
+        after_run_open();
+        if let (Some(app), Some(ownership)) = (app, ownership) {
+            // Yield the app session when a desktop action (detach, project switch or target
+            // change) happened since the ownership snapshot before the attached files were read;
+            // the run still has its own.
+            let _ = app.open_project_for_attach(project, ownership)?;
             // The app-side open may have reloaded metadata saved while it read (such as a new
-            // permission); give this run engine the same current metadata.
+            // permission); give this run engine the same current metadata when it is readable.
             if let Ok(latest) = Project::open(&dir) {
-                project = latest;
+                let mut session = self.engine.session();
+                let same_project = session.project.as_ref().is_some_and(|open| open.root == dir);
+                if same_project && let Some(open) = session.project_mut() {
+                    open.meta = latest.meta;
+                }
             }
         }
-        self.engine.open_project(project)?;
         self.engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
         Ok(())
     }
@@ -2512,8 +2528,8 @@ fn refresh_start(engine: &Arc<Engine>, ws: &Workspace, nonblocking: bool) -> Ref
 }
 
 /// Publish finished-tool findings while a turn leaves before `TurnDone`. Wait at most until
-/// `until` for a free session, but once the session lock is acquired, finish a refused prepared
-/// refresh under it so another call's change cannot drop the saved findings.
+/// `until` for a free session, read only within that deadline, and leave findings on disk when
+/// the session stays busy or keeps changing past it.
 fn refresh_before_leaving(engine: &Arc<Engine>, ws: &Workspace, pending_refresh: &mut Option<PendingRefresh>, until: Instant) {
     refresh_before_leaving_with(engine, ws, pending_refresh, until, || {});
 }
@@ -2527,13 +2543,16 @@ fn refresh_before_leaving_with(
     until: Instant,
     mut after_prepare: impl FnMut(),
 ) {
-    let target = ws.investigation_dir();
     loop {
         if pending_refresh.is_none() {
+            if Instant::now() >= until {
+                log::warn!("Left without refreshing the investigation: the refresh ran out of time.");
+                break;
+            }
             match refresh_start(engine, ws, true) {
                 RefreshStart::NotOpen => break,
                 RefreshStart::Busy => {}
-                RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
+                RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read_until(project, &seed, until) {
                     Ok(prepared) => {
                         after_prepare();
                         *pending_refresh = Some(PendingRefresh { seed, prepared });
@@ -2550,19 +2569,14 @@ fn refresh_before_leaving_with(
                 if session.apply_project_refresh(pending.prepared, &pending.seed) {
                     break;
                 }
-                // The session changed while files were read, but it is ours now: publish under
-                // this hold instead of letting the leaving deadline drop the saved findings.
-                if let Some(current) = session.project.clone().filter(|project| project.root == target)
-                    && let Err(error) = session.open_project(current)
-                {
-                    log::warn!("Couldn't refresh the investigation: {}", error.message);
-                }
-                break;
+                // The session changed while files were read. Read again outside the lock while
+                // the deadline allows instead of doing another full read under this hold.
+            } else {
+                *pending_refresh = Some(pending);
             }
-            *pending_refresh = Some(pending);
         }
         if Instant::now() >= until {
-            log::warn!("Left without refreshing the investigation: another tool still holds the session.");
+            log::warn!("Left without refreshing the investigation: another tool still holds the session or the project kept changing.");
             break;
         }
         std::thread::sleep(Duration::from_millis(20));

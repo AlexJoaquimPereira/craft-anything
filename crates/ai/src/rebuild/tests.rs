@@ -3929,6 +3929,65 @@ fn a_saved_asset_key_gets_an_api_builders_tool_past_the_key_check() {
     assert!(worker.assets, "the brief and the tools go by the same read");
 }
 
+/// A build attach whose second open fails does not leave the app pointing at the build.
+#[test]
+fn a_failed_build_attach_leaves_the_app_project_and_targets_unchanged() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::Target;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    let existing = Project::create(&dir.path().join("existing.cany"), "Existing", Purpose::Education).unwrap();
+    app.session().open_project(existing.clone()).unwrap();
+    let target = Target::from_bytes(dir.path().join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+    let target_id = app.session().add_target(target);
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let investigation = ws.investigation_dir();
+    let error =
+        worker.attach_with(&ws, move || std::fs::rename(investigation.join("project.toml"), investigation.join("project.toml.bak")).unwrap()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let session = app.session();
+    assert_eq!(session.project.as_ref().map(|project| project.root.clone()), Some(existing.root.clone()), "the app keeps its previous project");
+    assert!(session.target(&target_id).is_some(), "the app keeps its previous target");
+}
+
+/// A desktop action after the build's own project read yields the app session instead of
+/// overwriting the desktop's newer target.
+#[test]
+fn a_build_attach_yields_to_a_desktop_target_replacement_after_the_run_open() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::{RawSpec, Target, TargetKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    let existing = Project::create(&dir.path().join("existing.cany"), "Existing", Purpose::Education).unwrap();
+    app.session().open_project(existing.clone()).unwrap();
+    let mut target = Target::from_bytes(dir.path().join("raw.bin"), "raw.bin".into(), vec![0x90, 0x90, 0xC3]);
+    target.kind = TargetKind::RawBinary;
+    target.raw = Some(RawSpec { architecture: "x86_64".into(), entry_point: 0x1000 });
+    let target_id = app.session().add_target(target);
+    let mut replacement = app.session().target(&target_id).unwrap().target.clone();
+    replacement.raw = Some(RawSpec { architecture: "arm64".into(), entry_point: 0x1000 });
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let desktop = app.clone();
+    worker
+        .attach_with(&ws, move || {
+            desktop.session().add_target(replacement);
+        })
+        .unwrap();
+    let session = app.session();
+    assert_eq!(session.project_root(), Some(existing.root), "the app keeps its previous project");
+    assert_eq!(
+        session.target(&target_id).unwrap().target.raw.as_ref().map(|raw| raw.architecture.as_str()),
+        Some("arm64"),
+        "the app keeps its replacement target"
+    );
+}
+
 /// A build attaches its investigation to the app's engine, so it is a project switch like any
 /// other: the target the person had open closes before the build's tools can record into the
 /// build's project. The app shows the project screen; going back to the target asks them to open
@@ -5184,11 +5243,12 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
 }
 
 /// A tracked same-project change can invalidate the leaving refresh's prepared snapshot after
-/// the lock is acquired. If the deadline has elapsed, publish under that lock instead of
-/// leaving the finished tool's saved finding out of the open view.
+/// its read. The leaving refresh prepares again outside the lock and publishes before its
+/// deadline instead of holding the session for another read.
 #[test]
-fn a_leaving_refresh_refused_by_a_concurrent_change_publishes_under_the_lock() {
+fn a_leaving_refresh_refused_by_a_concurrent_change_prepares_again_outside_the_lock() {
     use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
@@ -5200,9 +5260,33 @@ fn a_leaving_refresh_refused_by_a_concurrent_change_publishes_under_the_lock() {
     let engine = w.engine.clone();
     let contender = engine.clone();
     let mut pending = None;
-    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), move || {
-        let _ = contender.session().project_mut();
+    let invalidated = AtomicBool::new(false);
+    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now() + Duration::from_secs(5), move || {
+        if !invalidated.swap(true, Ordering::SeqCst) {
+            let _ = contender.session().project_mut();
+        }
     });
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A leaving refresh past its deadline leaves the finished tool's finding on disk for the next
+/// refresh instead of reading the project under the session lock.
+#[test]
+fn a_leaving_refresh_past_its_deadline_leaves_findings_for_later() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved after the leaving deadline", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let mut pending = None;
+    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), || {});
+    assert!(w.engine.session().unknown(&unknown.id).is_none(), "a leaving refresh past its deadline leaves the finding on disk");
+    refresh_investigation(&engine, &ws);
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
 }
 
