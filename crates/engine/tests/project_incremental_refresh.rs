@@ -1,4 +1,4 @@
-use craft_anything_engine::Engine;
+use craft_anything_engine::{Engine, ProjectRefreshOutcome};
 use craft_anything_engine::project::{Project, Purpose, write_atomic};
 use craft_anything_engine::session::{MAX_LOADED_EVIDENCE, PreparedProjectRefresh, Session};
 use craft_anything_engine::tools::investigation_tools;
@@ -387,14 +387,14 @@ fn try_refresh_open_project_at_ignores_another_open_project() {
     a.store_evidence(&in_a).unwrap();
     b.store_evidence(&in_b).unwrap();
 
-    assert!(!engine.try_refresh_open_project_at(&b.root).unwrap());
+    assert_eq!(engine.try_refresh_open_project_at(&b.root).unwrap(), ProjectRefreshOutcome::NotOpen);
     let session = engine.session();
     assert_eq!(session.project_root(), Some(a.root.clone()));
     assert!(session.evidence(&in_a.id).is_none());
     assert!(session.evidence(&in_b.id).is_none());
     drop(session);
 
-    assert!(engine.try_refresh_open_project_at(&a.root).unwrap());
+    assert_eq!(engine.try_refresh_open_project_at(&a.root).unwrap(), ProjectRefreshOutcome::Refreshed);
     assert_eq!(engine.session().evidence(&in_a.id), Some(&in_a));
 }
 

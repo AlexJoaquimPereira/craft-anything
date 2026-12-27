@@ -139,6 +139,19 @@ type AssetKeysCell = std::sync::Arc<KeysCell>;
 /// are being read outside the lock.
 const PROJECT_REFRESH_TRIES: usize = 8;
 
+/// The outcome of one non-blocking target-specific project refresh attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectRefreshOutcome {
+    /// The prepared refresh was applied to the open project.
+    Refreshed,
+    /// Another project (or no project) is open, so the session was left untouched.
+    NotOpen,
+    /// The session lock was busy before reading; try again later.
+    Busy,
+    /// The session changed or became busy after the read; retry or refresh under the lock.
+    Changed,
+}
+
 /// The refresh couldn't take a stable snapshot because the session is busy or kept changing.
 fn project_refresh_busy() -> ToolError {
     ToolError::new(ErrorCode::TimedOut, "The project is busy or changed while it was being refreshed.").with_remediation("Try again.")
@@ -352,23 +365,30 @@ impl Engine {
     }
 
     /// One non-blocking refresh attempt only while `root` is still the open project. Returns
-    /// `false` without touching the session when another project (or none) is open, leaving the
-    /// target's findings on disk for when it is opened again.
-    pub fn try_refresh_open_project_at(&self, root: &std::path::Path) -> Result<bool, ToolError> {
+    /// [`ProjectRefreshOutcome::NotOpen`] without touching the session when another project (or
+    /// none) is open, leaving the target's findings on disk for when it is opened again.
+    pub fn try_refresh_open_project_at(&self, root: &std::path::Path) -> Result<ProjectRefreshOutcome, ToolError> {
+        self.try_refresh_open_project_at_observing(root, || {})
+    }
+
+    /// [`Engine::try_refresh_open_project_at`] with a hook after the read and before its apply, so
+    /// a test can invalidate the prepared snapshot.
+    fn try_refresh_open_project_at_observing(&self, root: &std::path::Path, after_prepare: impl FnOnce()) -> Result<ProjectRefreshOutcome, ToolError> {
         let root = crate::workspace::normalized(root);
         let (seed, project) = {
-            let Some(session) = self.try_session() else { return Err(project_refresh_busy()) };
+            let Some(session) = self.try_session() else { return Ok(ProjectRefreshOutcome::Busy) };
             match &session.project {
                 Some(project) if crate::workspace::normalized(&project.root) == root => (session.project_refresh_seed(&project.root), project.clone()),
-                _ => return Ok(false),
+                _ => return Ok(ProjectRefreshOutcome::NotOpen),
             }
         };
         let prepared = crate::session::PreparedProjectRefresh::read(project, &seed)?;
-        let Some(mut session) = self.try_session() else { return Err(project_refresh_busy()) };
+        after_prepare();
+        let Some(mut session) = self.try_session() else { return Ok(ProjectRefreshOutcome::Changed) };
         if session.project.as_ref().is_none_or(|project| crate::workspace::normalized(&project.root) != root) {
-            return Ok(false);
+            return Ok(ProjectRefreshOutcome::NotOpen);
         }
-        if session.apply_project_refresh(prepared, &seed) { Ok(true) } else { Err(project_refresh_busy()) }
+        if session.apply_project_refresh(prepared, &seed) { Ok(ProjectRefreshOutcome::Refreshed) } else { Ok(ProjectRefreshOutcome::Changed) }
     }
 
     /// Load the asset keys this engine and the runs beside it spend from, and use them in
@@ -1244,6 +1264,26 @@ mod tests {
             .unwrap();
         assert!(attached, "a metadata-only change still retries");
         assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["run_program"]);
+    }
+
+    /// Nonblocking target refresh reports busy and changed outcomes accurately.
+    #[test]
+    fn try_refresh_open_project_at_reports_busy_and_changed_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        engine.open_project(a.clone()).unwrap();
+        let worker = engine.clone();
+        let outcome = engine
+            .try_refresh_open_project_at_observing(&a.root, move || {
+                let _ = worker.session().project_mut();
+            })
+            .unwrap();
+        assert_eq!(outcome, ProjectRefreshOutcome::Changed);
+        assert_eq!(engine.try_refresh_open_project_at(&a.root).unwrap(), ProjectRefreshOutcome::Refreshed);
+        let held = engine.session();
+        assert_eq!(engine.try_refresh_open_project_at(&a.root).unwrap(), ProjectRefreshOutcome::Busy);
+        drop(held);
     }
 
     /// Repeated contention falls back to an in-lock open with saved metadata.
