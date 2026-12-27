@@ -135,9 +135,6 @@ pub struct Engine {
 
 type AssetKeysCell = std::sync::Arc<KeysCell>;
 
-/// Which project is open and its permissions at the start of an open operation.
-type ObservedLivePermissions = (std::path::PathBuf, Vec<String>);
-
 /// How many times a project refresh retries when another call changes the session while its files
 /// are being read outside the lock.
 const PROJECT_REFRESH_TRIES: usize = 8;
@@ -221,14 +218,14 @@ impl Engine {
     }
 
     /// Open `project` on this engine, reading and hashing its stored records outside the session
-    /// lock. The first attempt installs the supplied project metadata when it still matches
-    /// `project.toml`, including a saved allow-list removal; when saved metadata changed since
-    /// the snapshot was supplied, the current disk metadata wins. If another call changes the
-    /// session during a read, retries reload metadata from disk and keep permissions only when
-    /// the open same-root project changed them meanwhile. The lock is taken to snapshot what may
-    /// be reused, reload metadata on retries, and swap in the prepared result. After repeated
-    /// contention it falls back to opening under the lock so a caller such as build attach is not
-    /// failed by a busy project.
+    /// lock. Opening installs the current `project.toml` metadata, including a saved allow-list
+    /// removal; a stale supplied snapshot or unsaved live permission never overrides disk. Each
+    /// attempt verifies the disk metadata again before applying, and retries reload metadata and
+    /// records after any session or disk change. The lock is taken to snapshot what may be reused,
+    /// read metadata, and swap in the prepared result. A missing or unreadable `project.toml`
+    /// fails the open instead of trusting the supplied snapshot. After repeated contention it
+    /// falls back to opening under the lock so a caller such as build attach is not failed by a
+    /// busy project.
     pub fn open_project(&self, project: crate::project::Project) -> Result<(), ToolError> {
         self.open_project_observing(project, |_| {})
     }
@@ -237,28 +234,46 @@ impl Engine {
     /// its files were read: a desktop detach, project switch or target change wins, and `false`
     /// is returned without altering the session. Metadata-only changes retry normally.
     pub fn open_project_for_attach(&self, project: crate::project::Project) -> Result<bool, ToolError> {
-        self.open_project_inner(project, true, |_| {})
+        self.open_project_inner(project, true, |_| {}, || {})
     }
 
     /// Open `project` with `after_prepare` called after each prepared read and before its
     /// session-locked apply, so a test can interleave a saved permission or project switch.
     fn open_project_observing(&self, project: crate::project::Project, after_prepare: impl FnMut(&crate::project::Project)) -> Result<(), ToolError> {
-        self.open_project_inner(project, false, after_prepare).map(|_| ())
+        self.open_project_inner(project, false, after_prepare, || {}).map(|_| ())
+    }
+
+    /// Keep the newly opened project's metadata in line with disk after apply; detach it if disk
+    /// metadata can no longer be read.
+    fn sync_opened_metadata(session: &mut crate::session::Session, root: &std::path::Path, disk_meta: &crate::project::ProjectMeta) -> Result<(), ToolError> {
+        match crate::project::Project::open(root) {
+            Ok(current) => {
+                if current.meta != *disk_meta
+                    && let Some(project) = session.project_mut()
+                {
+                    project.meta = current.meta;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                session.close_project();
+                Err(error)
+            }
+        }
     }
 
     /// The refresh loop behind [`Engine::open_project`] and [`Engine::open_project_for_attach`].
     fn open_project_inner(
         &self,
-        mut project: crate::project::Project,
+        project: crate::project::Project,
         guard_ownership: bool,
         mut after_prepare: impl FnMut(&crate::project::Project),
+        mut during_fallback: impl FnMut(),
     ) -> Result<bool, ToolError> {
         let root = project.root.clone();
-        let root_key = crate::workspace::normalized(&root);
-        let mut initial_live: Option<ObservedLivePermissions> = None;
         let mut initial_ownership: Option<crate::session::ProjectOwnership> = None;
         for attempt in 0..PROJECT_REFRESH_TRIES {
-            let (seed, snapshot) = {
+            let (seed, snapshot, disk_meta) = {
                 let session = self.session();
                 let seed = session.project_refresh_seed(&root);
                 if attempt == 0 {
@@ -266,37 +281,23 @@ impl Engine {
                 } else if guard_ownership && initial_ownership.as_ref() != Some(&session.project_ownership()) {
                     return Ok(false);
                 }
-                let live = session.project.as_ref().map(|open| (crate::workspace::normalized(&open.root), open.meta.allowed_tools.clone()));
-                let mut snapshot = project.clone();
-                if attempt == 0 {
-                    initial_live = live;
-                    // The supplied snapshot may predate metadata saved by another call. Validate
-                    // it against project.toml under the seed lock; keep supplied metadata,
-                    // including a saved removal, when it still matches disk.
-                    if let Ok(current) = crate::project::Project::open(&root)
-                        && current.meta != snapshot.meta
-                    {
-                        snapshot = current;
-                    }
-                } else {
-                    snapshot = crate::project::Project::open(&root).unwrap_or(snapshot);
-                    if let Some((live_root, live_tools)) = &live
-                        && *live_root == root_key
-                        && initial_live.as_ref().is_none_or(|(prev_root, prev_tools)| prev_root != live_root || prev_tools != live_tools)
-                    {
-                        snapshot.meta.allowed_tools.clone_from(live_tools);
-                    }
-                }
-                (seed, snapshot)
+                let snapshot = crate::project::Project::open(&root)?;
+                let disk_meta = snapshot.meta.clone();
+                (seed, snapshot, disk_meta)
             };
-            project = snapshot.clone();
-            let prepared = crate::session::PreparedProjectRefresh::read(snapshot, &seed)?;
-            after_prepare(&project);
+            let prepared = crate::session::PreparedProjectRefresh::read(snapshot.clone(), &seed)?;
+            after_prepare(&snapshot);
             let mut session = self.session();
             if guard_ownership && initial_ownership.as_ref() != Some(&session.project_ownership()) {
                 return Ok(false);
             }
+            if crate::project::Project::open(&root)?.meta != disk_meta {
+                // Another handle changed project.toml while the files were read: retry with the
+                // new metadata instead of installing the stale metadata.
+                continue;
+            }
             if session.apply_project_refresh(prepared, &seed) {
+                Self::sync_opened_metadata(&mut session, &root, &disk_meta)?;
                 return Ok(true);
             }
         }
@@ -304,15 +305,12 @@ impl Engine {
         if guard_ownership && initial_ownership.as_ref() != Some(&session.project_ownership()) {
             return Ok(false);
         }
-        let live = session.project.as_ref().map(|open| (crate::workspace::normalized(&open.root), open.meta.allowed_tools.clone()));
-        let mut project = crate::project::Project::open(&root).unwrap_or(project);
-        if let Some((live_root, live_tools)) = &live
-            && *live_root == root_key
-            && initial_live.as_ref().is_none_or(|(prev_root, prev_tools)| prev_root != live_root || prev_tools != live_tools)
-        {
-            project.meta.allowed_tools.clone_from(live_tools);
-        }
-        session.open_project(project).map(|_| true)
+        let project = crate::project::Project::open(&root)?;
+        let disk_meta = project.meta.clone();
+        session.open_project(project)?;
+        during_fallback();
+        Self::sync_opened_metadata(&mut session, &root, &disk_meta)?;
+        Ok(true)
     }
 
     /// Refresh the currently open project through [`Engine::open_project`]'s two-phase read and
@@ -811,6 +809,7 @@ mod tests {
         assert_eq!(got.expect("the read waited for the session").as_deref(), Some(a.root.as_path()));
     }
 
+    /// A retry after another call switches projects reloads the saved grant for the requested project.
     #[test]
     fn opening_a_project_retries_with_saved_metadata_after_a_switch() {
         let dir = tempfile::tempdir().unwrap();
@@ -842,30 +841,219 @@ mod tests {
         assert_eq!(open.meta.allowed_tools, ["run_program"]);
     }
 
+    /// A permission grant saved to disk during contention survives retries and the lock fallback.
     #[test]
-    fn opening_a_project_keeps_an_unsaved_live_permission_across_repeated_contention() {
+    fn opening_a_project_keeps_a_permission_grant_saved_during_contention() {
         let dir = tempfile::tempdir().unwrap();
         let a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
         let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
         engine.open_project(a.clone()).unwrap();
         let worker = engine.clone();
-        let mut calls = 0;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = calls.clone();
         engine
             .open_project_observing(a.clone(), move |_| {
-                calls += 1;
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut session = worker.session();
-                if calls == 1 {
-                    session.project_mut().unwrap().meta.allowed_tools.push("live_only".into());
-                } else if calls == 2 {
+                if call == 0 {
+                    let open = session.project_mut().unwrap();
+                    open.meta.allowed_tools.push("run_program".into());
+                    open.save_meta().unwrap();
+                } else {
                     let _ = session.project_mut();
                 }
             })
             .unwrap();
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 8, "all optimistic attempts were contended");
         let open = engine.session().project.clone().unwrap();
         assert_eq!(open.root, a.root);
-        assert_eq!(open.meta.allowed_tools, ["live_only"]);
+        assert_eq!(open.meta.allowed_tools, ["run_program"]);
     }
 
+    /// An unsaved live permission grant does not survive an open over disk metadata.
+    #[test]
+    fn opening_a_project_does_not_keep_an_unsaved_live_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        engine.open_project(a.clone()).unwrap();
+        let worker = engine.clone();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        engine
+            .open_project_observing(a.clone(), move |_| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut session = worker.session();
+                if call == 0 {
+                    session.project_mut().unwrap().meta.allowed_tools.push("live_only".into());
+                } else {
+                    let _ = session.project_mut();
+                }
+            })
+            .unwrap();
+        assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty());
+    }
+
+    /// Metadata changed by another handle during the lock-held fallback read is synced.
+    #[test]
+    fn opening_a_project_fallback_syncs_metadata_changed_during_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        a.meta.allowed_tools.push("run_program".into());
+        a.save_meta().unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        engine.open_project(a.clone()).unwrap();
+        let worker = engine.clone();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let root = a.root.clone();
+        let mut injected = false;
+        let attached = engine
+            .open_project_inner(
+                a.clone(),
+                true,
+                move |_| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = worker.session().project_mut();
+                },
+                move || {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    let mut current = project::Project::open(&root).unwrap();
+                    current.meta.allowed_tools.clear();
+                    current.save_meta().unwrap();
+                },
+            )
+            .unwrap();
+        assert!(attached);
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty(), "the fallback read installs the synced disk metadata");
+    }
+
+    /// A fallback open detaches the project if metadata disappears during its lock-held read.
+    #[test]
+    fn opening_a_project_fallback_detaches_when_metadata_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        engine.open_project(a.clone()).unwrap();
+        let worker = engine.clone();
+        let root = a.root.clone();
+        let error = engine
+            .open_project_inner(
+                a,
+                false,
+                move |_| {
+                    let _ = worker.session().project_mut();
+                },
+                move || std::fs::rename(root.join("project.toml"), root.join("project.toml.bak")).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(engine.session().project.is_none(), "the stale project is detached when metadata cannot be verified");
+    }
+
+    /// A disk-only metadata removal during the read is retried even without a session change.
+    #[test]
+    fn opening_a_project_retries_a_metadata_removal_saved_during_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        a.meta.allowed_tools.push("run_program".into());
+        a.save_meta().unwrap();
+        let stale = project::Project::open(&a.root).unwrap();
+        let engine = Engine::new(crate::testing::session());
+        let root = a.root.clone();
+        let mut injected = false;
+        engine
+            .open_project_observing(stale, move |_| {
+                if injected {
+                    return;
+                }
+                injected = true;
+                let mut current = project::Project::open(&root).unwrap();
+                current.meta.allowed_tools.clear();
+                current.save_meta().unwrap();
+            })
+            .unwrap();
+        assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty());
+    }
+
+    /// A saved removal beats a stale live grant on a project opened during retries and fallback.
+    #[test]
+    fn opening_a_project_keeps_a_saved_removal_over_a_project_opened_during_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        a.meta.allowed_tools.push("run_program".into());
+        a.save_meta().unwrap();
+        let stale = project::Project::open(&a.root).unwrap();
+
+        // Retry path: the target opens in the session with a stale live grant while disk removes it.
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        let worker = engine.clone();
+        let root = a.root.clone();
+        let live = stale.clone();
+        let mut injected = false;
+        engine
+            .open_project_observing(stale.clone(), move |_| {
+                if injected {
+                    return;
+                }
+                injected = true;
+                let mut current = project::Project::open(&root).unwrap();
+                current.meta.allowed_tools.clear();
+                current.save_meta().unwrap();
+                worker.session().open_project(live.clone()).unwrap();
+            })
+            .unwrap();
+        assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty(), "disk removal wins over a project opened during the retry");
+
+        // Fallback path: every optimistic attempt is stale until the locked fallback.
+        a.meta.allowed_tools = vec!["run_program".into()];
+        a.save_meta().unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        let worker = engine.clone();
+        let root = a.root.clone();
+        let live = project::Project::open(&a.root).unwrap();
+        let stale = live.clone();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        engine
+            .open_project_observing(stale, move |_| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut session = worker.session();
+                if call == 0 {
+                    let mut current = project::Project::open(&root).unwrap();
+                    current.meta.allowed_tools.clear();
+                    current.save_meta().unwrap();
+                    session.open_project(live.clone()).unwrap();
+                } else {
+                    let _ = session.project_mut();
+                }
+            })
+            .unwrap();
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty(), "disk removal wins over a project opened during the fallback");
+    }
+
+    /// An unreadable project.toml fails the open instead of installing stale metadata.
+    #[test]
+    fn opening_a_project_fails_when_its_metadata_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = project::Project::create(&dir.path().join("a.cany"), "A", project::Purpose::default()).unwrap();
+        a.meta.allowed_tools.push("run_program".into());
+        a.save_meta().unwrap();
+        let engine = Engine::new(crate::testing::session());
+        let root = a.root.clone();
+        std::fs::remove_file(root.join("project.toml")).unwrap();
+
+        let error = engine.open_project(a).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.message.contains(&root.display().to_string()), "{}", error.message);
+        assert!(engine.session().project.is_none(), "stale metadata was not installed");
+    }
+
+    /// A saved allow-list removal during the read is observed on retry.
     #[test]
     fn opening_a_project_retry_observes_a_removal_saved_during_the_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -891,6 +1079,7 @@ mod tests {
         assert!(engine.session().project.as_ref().unwrap().meta.allowed_tools.is_empty());
     }
 
+    /// Metadata saved through a separate project handle is reloaded on retry.
     #[test]
     fn opening_a_project_retry_observes_metadata_saved_by_a_separate_handle() {
         let dir = tempfile::tempdir().unwrap();
@@ -922,6 +1111,7 @@ mod tests {
         assert_eq!(open.meta.allowed_tools, ["disk_only"]);
     }
 
+    /// Stale supplied metadata cannot overwrite newer saved metadata or removals.
     #[test]
     fn opening_a_project_uses_saved_metadata_over_a_stale_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -947,6 +1137,7 @@ mod tests {
         assert!(open.meta.allowed_tools.is_empty());
     }
 
+    /// Attach yields when targets change, another project opens, or its workspace is detached mid-read.
     #[test]
     fn attaching_a_project_yields_to_newer_desktop_ownership_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -956,15 +1147,20 @@ mod tests {
         let target = crate::target::Target::from_bytes(dir.path().join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
         let mut injected = false;
         let attached = engine
-            .open_project_inner(build, true, move |_| {
-                if injected {
-                    return;
-                }
-                injected = true;
-                let mut session = worker.session();
-                session.detach_workspace_investigation();
-                session.add_target(target.clone());
-            })
+            .open_project_inner(
+                build,
+                true,
+                move |_| {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    let mut session = worker.session();
+                    session.detach_workspace_investigation();
+                    session.add_target(target.clone());
+                },
+                || {},
+            )
             .unwrap();
         assert!(!attached, "attach yields to a detached target opened during its read");
         {
@@ -980,18 +1176,47 @@ mod tests {
         let b_for_hook = b.clone();
         let mut injected = false;
         let attached = engine
-            .open_project_inner(a, true, move |_| {
-                if injected {
-                    return;
-                }
-                injected = true;
-                worker.session().open_project(b_for_hook.clone()).unwrap();
-            })
+            .open_project_inner(
+                a,
+                true,
+                move |_| {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    worker.session().open_project(b_for_hook.clone()).unwrap();
+                },
+                || {},
+            )
             .unwrap();
         assert!(!attached, "attach yields to another project opened during its read");
         assert_eq!(engine.session().project_root(), Some(b.root));
+
+        let workspace = crate::workspace::Workspace::create(&dir.path().join("workspace"), "Arena", "Build it", crate::workspace::TargetRef::None).unwrap();
+        let build = project::Project::create(&workspace.investigation_dir(), "Arena", project::Purpose::default()).unwrap();
+        let engine = std::sync::Arc::new(Engine::new(crate::testing::session()));
+        engine.open_project(build.clone()).unwrap();
+        let worker = engine.clone();
+        let mut injected = false;
+        let attached = engine
+            .open_project_inner(
+                build,
+                true,
+                move |_| {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    assert!(worker.session().detach_workspace_investigation());
+                },
+                || {},
+            )
+            .unwrap();
+        assert!(!attached, "attach yields when its open workspace investigation is detached during the read");
+        assert!(engine.session().project.is_none(), "the detached workspace is not reattached");
     }
 
+    /// Attach still retries metadata-only changes during the read.
     #[test]
     fn attaching_a_project_still_retries_a_metadata_refresh() {
         let dir = tempfile::tempdir().unwrap();
@@ -1001,21 +1226,27 @@ mod tests {
         let worker = engine.clone();
         let mut injected = false;
         let attached = engine
-            .open_project_inner(a, true, move |_| {
-                if injected {
-                    return;
-                }
-                injected = true;
-                let mut session = worker.session();
-                let open = session.project_mut().unwrap();
-                open.meta.allowed_tools.push("run_program".into());
-                open.save_meta().unwrap();
-            })
+            .open_project_inner(
+                a,
+                true,
+                move |_| {
+                    if injected {
+                        return;
+                    }
+                    injected = true;
+                    let mut session = worker.session();
+                    let open = session.project_mut().unwrap();
+                    open.meta.allowed_tools.push("run_program".into());
+                    open.save_meta().unwrap();
+                },
+                || {},
+            )
             .unwrap();
         assert!(attached, "a metadata-only change still retries");
         assert_eq!(engine.session().project.as_ref().unwrap().meta.allowed_tools, ["run_program"]);
     }
 
+    /// Repeated contention falls back to an in-lock open with saved metadata.
     #[test]
     fn opening_a_project_fallback_reloads_saved_metadata_after_contention() {
         let dir = tempfile::tempdir().unwrap();
