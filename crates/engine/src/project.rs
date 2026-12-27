@@ -16,6 +16,7 @@ use crate::versioned::{Step, upgrade};
 use craft_anything_evidence::{ErrorCode, Evidence, ToolError, Unknown, is_evidence_id, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub const PROJECT_EXTENSION: &str = "cany";
 /// The current `project.toml` format version. Bumping it means appending a step to [`FORMAT_STEPS`].
@@ -28,6 +29,11 @@ const FIRST_FORMAT: u32 = 1;
 /// `FIRST_FORMAT + i` to `FIRST_FORMAT + i + 1`. None yet: format 1 is the only one so far.
 const FORMAT_STEPS: &[Step<toml::Table>] = &[];
 const _: () = assert!(FIRST_FORMAT as usize + FORMAT_STEPS.len() == FORMAT_VERSION as usize, "one step per project format");
+
+/// The error returned when a refresh deadline passes between file reads.
+pub(crate) fn refresh_timed_out() -> ToolError {
+    ToolError::new(ErrorCode::TimedOut, "The project refresh ran out of time.").with_remediation("Try again.")
+}
 
 /// Read a `project.toml` of any format this build understands, bringing older ones forward. A
 /// newer format is refused: a project's evidence layout may have changed in ways we can't see.
@@ -200,7 +206,19 @@ impl Project {
         write_atomic(&self.root.join("unknowns").join(format!("{safe}.json")), &text)
     }
 
+    /// Read the project's open questions from its unknowns folder.
     pub fn load_unknowns(&self) -> Result<Vec<Unknown>, ToolError> {
+        self.load_unknowns_until_inner(None)
+    }
+
+    /// Read the project's unknowns, stopping with a timed-out error once `until` passes between
+    /// file reads.
+    pub(crate) fn load_unknowns_until(&self, until: Instant) -> Result<Vec<Unknown>, ToolError> {
+        self.load_unknowns_until_inner(Some(until))
+    }
+
+    /// The shared body of [`Project::load_unknowns`] and [`Project::load_unknowns_until`].
+    fn load_unknowns_until_inner(&self, until: Option<Instant>) -> Result<Vec<Unknown>, ToolError> {
         let mut out = Vec::new();
         let dir = self.root.join("unknowns");
         let entries = match std::fs::read_dir(&dir) {
@@ -212,6 +230,9 @@ impl Project {
             Err(e) => return Err(ToolError::io(dir.display(), e)),
         };
         for e in entries.flatten() {
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return Err(refresh_timed_out());
+            }
             if let Ok(bytes) = std::fs::read(e.path()) {
                 match serde_json::from_slice::<Unknown>(&bytes) {
                     Ok(u) => out.push(u),

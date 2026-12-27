@@ -259,6 +259,28 @@ fn preparing_a_refresh_reads_and_hashes_while_the_session_lock_is_held() {
     assert_eq!(investigation_tools::cached(&session).revision, 7);
 }
 
+/// A deadline-aware refresh stops before reading files once its deadline has passed.
+#[test]
+fn prepared_refresh_stops_at_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project(&dir.path().join("project.cany"));
+    let ev = evidence(0, 64);
+    project.store_evidence(&ev).unwrap();
+    let unknowns = project.root.join("unknowns");
+    std::fs::remove_dir_all(&unknowns).unwrap();
+    std::fs::write(&unknowns, b"not a directory").unwrap();
+    let session = Session::isolated(dir.path());
+    let seed = session.project_refresh_seed(&project.root);
+    let error = match PreparedProjectRefresh::read_until(project.clone(), &seed, Instant::now()) {
+        Ok(_) => panic!("an expired deadline must refuse the refresh"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, craft_anything_evidence::ErrorCode::TimedOut, "the deadline is checked before file reads");
+    std::fs::remove_file(&unknowns).unwrap();
+    std::fs::create_dir_all(&unknowns).unwrap();
+    assert!(PreparedProjectRefresh::read_until(project, &seed, Instant::now() + Duration::from_secs(5)).is_ok());
+}
+
 /// A prepared refresh is refused after local session state changes.
 #[test]
 fn a_prepared_refresh_is_refused_after_the_session_changes() {

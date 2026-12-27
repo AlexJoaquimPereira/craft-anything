@@ -8,6 +8,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Per-target annotations made by people or agents (names, comments, bookmarks).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -102,6 +103,9 @@ pub struct Session {
     /// Bumped whenever project-backed session state changes, so a refresh prepared without the
     /// session lock can tell that its snapshot is stale before swapping it in.
     project_refresh_version: u64,
+    /// Bumped whenever targets are added, closed or selected, so ownership can tell a same-key
+    /// target replacement apart from routine metadata or record changes.
+    target_generation: u64,
     /// Session-wide caches not tied to a target (device lists, browser connections…).
     pub ext: Extensions,
     /// Where this session keeps config.toml and plugin caches, when not the usual folder
@@ -117,12 +121,14 @@ pub struct Session {
 }
 
 /// Which project owns the session and which targets it has open. Metadata or record changes keep
-/// it the same; a detach, project switch or target change means a newer desktop action.
+/// it the same; a detach, project switch or target change (including a same-key replacement)
+/// means a newer desktop action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectOwnership {
     root: Option<PathBuf>,
     targets: Vec<TargetId>,
     active: Option<TargetId>,
+    target_generation: u64,
 }
 
 /// Session state used to prepare a project refresh without holding the session lock. Keeping its
@@ -160,12 +166,40 @@ impl PreparedProjectRefresh {
     /// can prepare while other tools use the session, then pass this and `seed` to
     /// [`Session::apply_project_refresh`].
     pub fn read(project: Project, seed: &ProjectRefreshSeed) -> Result<Self, ToolError> {
+        Self::read_inner(project, seed, None)
+    }
+
+    /// Like [`PreparedProjectRefresh::read`], but returns a timed-out error once `until` passes
+    /// between file reads so a caller with a deadline stays bounded.
+    pub fn read_until(project: Project, seed: &ProjectRefreshSeed, until: Instant) -> Result<Self, ToolError> {
+        Self::read_inner(project, seed, Some(until))
+    }
+
+    /// Replace the snapshot's metadata with the disk metadata verified just before applying.
+    pub(crate) fn with_meta(mut self, meta: crate::project::ProjectMeta) -> Self {
+        self.project.meta = meta;
+        self
+    }
+
+    /// The shared body of [`PreparedProjectRefresh::read`] and
+    /// [`PreparedProjectRefresh::read_until`].
+    fn read_inner(project: Project, seed: &ProjectRefreshSeed, until: Option<Instant>) -> Result<Self, ToolError> {
         if seed.root != crate::workspace::normalized(&project.root) {
             return Err(ToolError::internal("The project refresh seed belongs to another project.").with_remediation("Try again."));
         }
+        check_refresh_deadline(until)?;
         // Read the new project's questions first: a failed read leaves the current project as it was.
-        let unknowns = project.load_unknowns()?;
-        let annotations = seed.annotations.iter().map(|(id, sha256)| (id.clone(), project.load_annotations(sha256))).collect();
+        let unknowns = match until {
+            Some(until) => project.load_unknowns_until(until)?,
+            None => project.load_unknowns()?,
+        };
+        check_refresh_deadline(until)?;
+        let mut annotations = Vec::with_capacity(seed.annotations.len());
+        for (id, sha256) in &seed.annotations {
+            check_refresh_deadline(until)?;
+            annotations.push((id.clone(), project.load_annotations(sha256)));
+        }
+        check_refresh_deadline(until)?;
         let mut stored = project.evidence_files();
         // Newest first, so the budget keeps the most recent work.
         stored.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
@@ -175,6 +209,7 @@ impl PreparedProjectRefresh {
         let mut bytes = 0u64;
         let mut unloaded_evidence = 0;
         for (i, f) in stored.iter().enumerate() {
+            check_refresh_deadline(until)?;
             if loaded_count >= MAX_LOADED_EVIDENCE || bytes.saturating_add(f.bytes) > MAX_LOADED_EVIDENCE_BYTES {
                 unloaded_evidence = stored.len().saturating_sub(i);
                 break;
@@ -192,15 +227,26 @@ impl PreparedProjectRefresh {
                 Err(e) => log::warn!("skipping project evidence {}: {}", f.id, e.message),
             }
         }
+        check_refresh_deadline(until)?;
         let investigation = crate::tools::investigation_tools::prepare_refresh(&project.root, seed.investigation.as_ref());
         Ok(PreparedProjectRefresh { project, unknowns, records, digests, unloaded_evidence, annotations, investigation })
     }
+}
+
+/// Return the refresh deadline error once `until` has passed.
+fn check_refresh_deadline(until: Option<Instant>) -> Result<(), ToolError> {
+    if until.is_some_and(|until| Instant::now() >= until) { Err(crate::project::refresh_timed_out()) } else { Ok(()) }
 }
 
 impl Session {
     /// Record that project-backed session state changed, so any prepared refresh is re-read.
     pub(crate) fn note_project_changed(&mut self) {
         self.project_refresh_version = self.project_refresh_version.wrapping_add(1);
+    }
+
+    /// Record that the open target set or selection changed, even when its keys look the same.
+    fn note_target_changed(&mut self) {
+        self.target_generation = self.target_generation.wrapping_add(1);
     }
 
     /// Snapshot the session's project ownership so an attach retry can yield to a newer desktop
@@ -210,6 +256,7 @@ impl Session {
             root: self.project.as_ref().map(|project| crate::workspace::normalized(&project.root)),
             targets: self.targets.keys().cloned().collect(),
             active: self.active.clone(),
+            target_generation: self.target_generation,
         }
     }
 
@@ -250,6 +297,7 @@ impl Session {
             // save_annotations would write their annotations into this project's store.
             self.targets.clear();
             self.active = None;
+            self.note_target_changed();
         } else if first_open {
             let mut loaded: HashMap<_, _> = annotations.into_iter().collect();
             for open_target in self.targets.values_mut() {
@@ -446,6 +494,7 @@ impl Session {
             .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
+        self.note_target_changed();
         self.note_project_changed();
         id
     }
@@ -457,6 +506,7 @@ impl Session {
             if self.active.as_ref() == Some(id) {
                 self.active = self.targets.keys().next_back().cloned();
             }
+            self.note_target_changed();
             self.note_project_changed();
         }
         removed
@@ -482,6 +532,7 @@ impl Session {
     pub fn set_active(&mut self, id: &TargetId) -> Result<(), ToolError> {
         if self.targets.contains_key(id) {
             self.active = Some(id.clone());
+            self.note_target_changed();
             self.note_project_changed();
             Ok(())
         } else {
@@ -588,6 +639,7 @@ impl Session {
         self.clear_ledger();
         self.targets.clear();
         self.active = None;
+        self.note_target_changed();
         crate::tools::investigation_tools::cache(self, crate::tools::investigation_tools::Investigation::default());
     }
 
