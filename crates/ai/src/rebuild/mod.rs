@@ -752,6 +752,8 @@ const USAGE_FLUSH: Duration = Duration::from_secs(60);
 
 /// How long a turn that ends early waits for the session to show what its finished tools wrote.
 const LEAVING_REFRESH_WAIT: Duration = Duration::from_secs(2);
+/// How long a normal turn-end refresh keeps retrying while other calls keep changing the session.
+const TURN_END_REFRESH_WAIT: Duration = Duration::from_secs(2);
 
 /// Said when a coding agent on an API key that takes no cap of its own starts a build (R5.3).
 /// Said when a coding agent runs over SSH on a project with a spending limit and this adapter
@@ -2311,7 +2313,7 @@ impl Worker {
                 }
                 if matches!(e, AgentEvent::TurnDone { .. }) {
                     pending_refresh = None;
-                    refresh_investigation(&self.shown(), ws);
+                    refresh_investigation(&self.shown(), ws, &self.stop);
                     refresh = false;
                 }
                 match &e {
@@ -2626,20 +2628,45 @@ fn refresh_before_leaving_with(
 
 /// Read the investigation again after the builder's tools changed it; a view refresh, so a
 /// failure is only logged. File reads and hashing happen before taking the session lock, and
-/// another call changing the session meanwhile makes the refresh prepare again. It keeps
-/// retrying outside the lock until the refreshed view can be published, so a finished turn leaves
-/// the open project current.
-fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
-    refresh_investigation_with(engine, ws, || {});
+/// another call changing the session meanwhile makes the refresh prepare again. It retries
+/// outside the lock within [`TURN_END_REFRESH_WAIT`] and stops when the build is cancelled, so
+/// turn completion and usage recording are not held up indefinitely.
+fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace, stop: &CancelToken) {
+    refresh_investigation_until(engine, ws, Instant::now() + TURN_END_REFRESH_WAIT, Some(stop), || {});
 }
 
-/// The retry loop behind [`refresh_investigation`]. `after_prepare` runs after each optimistic
-/// read and before its session-locked apply, so tests can interleave a session change.
-fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_prepare: impl FnMut()) {
+/// The retry loop used by tests with the normal deadline and no cancellation token.
+#[cfg(test)]
+fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, after_prepare: impl FnMut()) {
+    refresh_investigation_until(engine, ws, Instant::now() + TURN_END_REFRESH_WAIT, None, after_prepare);
+}
+
+/// The bounded retry loop behind [`refresh_investigation`]. `after_prepare` runs after each
+/// optimistic read and before its session-locked apply, so tests can interleave a session change.
+fn refresh_investigation_until(engine: &Arc<Engine>, ws: &Workspace, until: Instant, stop: Option<&CancelToken>, mut after_prepare: impl FnMut()) {
     let mut refusals = 0usize;
     loop {
-        let RefreshStart::Ready(seed, project) = refresh_start(engine, ws, false) else {
+        let expired = || {
+            if stop.is_some_and(|stop| stop.is_cancelled()) {
+                log::warn!("Left the investigation refresh: the build stopped.");
+                true
+            } else if Instant::now() >= until {
+                log::warn!("Left the investigation refresh for the next refresh: the session kept changing.");
+                true
+            } else {
+                false
+            }
+        };
+        if expired() {
             return;
+        }
+        let (seed, project) = match refresh_start(engine, ws, true) {
+            RefreshStart::NotOpen => return,
+            RefreshStart::Busy => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            RefreshStart::Ready(seed, project) => (seed, project),
         };
         let prepared = match PreparedProjectRefresh::read(project, &seed) {
             Ok(prepared) => prepared,
@@ -2649,12 +2676,20 @@ fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_pr
             }
         };
         after_prepare();
-        let applied = {
-            let mut session = engine.session();
-            session.apply_project_refresh(prepared, &seed)
-        };
-        if applied {
-            return;
+        let mut prepared = Some(prepared);
+        loop {
+            if expired() {
+                return;
+            }
+            let Some(mut session) = engine.try_session() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let Some(prepared) = prepared.take() else { break };
+            if session.apply_project_refresh(prepared, &seed) {
+                return;
+            }
+            break;
         }
         refusals += 1;
         if refusals == 8 {

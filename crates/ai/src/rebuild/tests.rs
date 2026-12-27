@@ -5495,8 +5495,53 @@ fn a_leaving_refresh_past_its_deadline_leaves_findings_for_later() {
     let mut pending = None;
     refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), || {});
     assert!(w.engine.session().unknown(&unknown.id).is_none(), "a leaving refresh past its deadline leaves the finding on disk");
-    refresh_investigation(&engine, &ws);
+    refresh_investigation(&engine, &ws, &CancelToken::default());
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A contended normal turn-end refresh stops at its deadline or when the build is cancelled,
+/// instead of holding up turn completion indefinitely.
+#[test]
+fn a_contended_turn_end_refresh_honors_its_deadline_and_cancellation() {
+    use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while refresh was contended", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let contender = engine.clone();
+    let started = Instant::now();
+    refresh_investigation_until(&engine, &ws, Instant::now() + Duration::from_millis(35), None, move || {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        let _ = contender.session().project_mut();
+    });
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    assert!(started.elapsed() < Duration::from_secs(1), "the turn-end refresh waited past its deadline");
+    assert!(w.engine.session().unknown(&unknown.id).is_none());
+
+    let stop = CancelToken::default();
+    let stop_hook = stop.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let contender = engine.clone();
+    let started = Instant::now();
+    refresh_investigation_until(&engine, &ws, Instant::now() + Duration::from_secs(30), Some(&stop), move || {
+        if hook_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            stop_hook.cancel();
+        }
+        let _ = contender.session().project_mut();
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the refresh stops after cancellation");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(w.engine.session().unknown(&unknown.id).is_none());
 }
 
 /// #1746 review: a stop isn't held up by a tool that keeps the session for longer, as a decompile
