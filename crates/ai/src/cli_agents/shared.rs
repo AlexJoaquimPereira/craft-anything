@@ -293,7 +293,8 @@ fn queue_refresh_error(held_events: &mut Vec<AgentEvent>, error: AgentEvent) {
 }
 
 /// Publish a refresh under the session lock only while the target project is still open; returns
-/// `false` without reading anything when another project or none is open.
+/// `false` without reading anything when another project or none is open. The blocking wait is
+/// intentional for the final publication on close, after the conversation has stopped.
 fn refresh_pending_under_lock(engine: &Engine, root: Option<&std::path::Path>) -> Result<bool, ToolError> {
     let Some(root) = root else { return Ok(false) };
     let target = craft_anything_engine::workspace::normalized(root);
