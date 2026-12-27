@@ -446,16 +446,18 @@ impl Session {
             .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
-        if self.project.is_none() {
-            self.note_project_changed();
-        }
+        self.note_project_changed();
         id
     }
 
+    /// Close a target and mark the session changed so a prepared refresh is refused.
     pub fn close_target(&mut self, id: &TargetId) -> Option<OpenTarget> {
         let removed = self.targets.remove(id);
-        if self.active.as_ref() == Some(id) {
-            self.active = self.targets.keys().next_back().cloned();
+        if removed.is_some() {
+            if self.active.as_ref() == Some(id) {
+                self.active = self.targets.keys().next_back().cloned();
+            }
+            self.note_project_changed();
         }
         removed
     }
@@ -476,9 +478,11 @@ impl Session {
         self.active.as_ref()
     }
 
+    /// Select a target and mark the session changed so a prepared refresh is refused.
     pub fn set_active(&mut self, id: &TargetId) -> Result<(), ToolError> {
         if self.targets.contains_key(id) {
             self.active = Some(id.clone());
+            self.note_project_changed();
             Ok(())
         } else {
             Err(ToolError::new(ErrorCode::NotFound, format!("No open target {id}")))
