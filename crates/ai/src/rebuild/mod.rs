@@ -1029,7 +1029,15 @@ impl Worker {
             session.project.as_ref().filter(|project| project.root == dir).map(|project| project.meta.clone())
         };
         let mut session = app.session();
-        let Some(meta) = Project::open(dir).ok().map(|project| project.meta).or(run_meta) else { return };
+        let meta = match Project::open(dir) {
+            Ok(project) => project.meta,
+            Err(_) => {
+                let Some(mut meta) = run_meta else { return };
+                let Some(open) = session.project.as_ref().filter(|project| project.root == dir) else { return };
+                meta.allowed_tools.retain(|tool| open.meta.allowed_tools.contains(tool));
+                meta
+            }
+        };
         if session.project.as_ref().is_some_and(|project| project.root == dir && project.meta != meta)
             && let Some(open) = session.project_mut()
         {

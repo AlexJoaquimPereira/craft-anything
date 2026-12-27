@@ -4013,6 +4013,49 @@ fn a_yielded_or_failed_desktop_attach_withdraws_stale_tool_permission() {
     }
 }
 
+/// When metadata becomes unreadable, the fallback keeps a desktop-side permission removal
+/// instead of restoring the run's older grant, and follow does not bring it back.
+#[test]
+fn a_failed_desktop_attach_keeps_a_desktop_permission_removal_over_the_older_run_copy() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let investigation = ws.investigation_dir();
+    let mut project = Project::create(&investigation, "B", Purpose::default()).unwrap();
+    project.meta.allowed_tools.push("project_play".into());
+    project.save_meta().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    app.session().open_project(project).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let hook_dir = investigation.clone();
+    let desktop = app.clone();
+    worker
+        .attach_with(&ws, move || {
+            desktop.session().project_mut().unwrap().meta.allowed_tools.clear();
+            std::fs::rename(hook_dir.join("project.toml"), hook_dir.join("project.toml.bak")).unwrap();
+        })
+        .unwrap();
+    let app_session = app.session();
+    assert_eq!(app_session.project_root(), Some(ws.investigation_dir()));
+    assert!(
+        app_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(),
+        "the fallback must not restore the run's older grant after the desktop removed it"
+    );
+    drop(app_session);
+    assert_eq!(
+        app.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+        ErrorCode::ConsentRequired,
+        "desktop calls no longer honor a stale grant restored by the fallback"
+    );
+    assert_eq!(
+        worker.engine.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+        ErrorCode::ConsentRequired,
+        "follow synchronization does not restore the removed grant to the run"
+    );
+}
+
 /// A desktop action after the build's own project read yields the app session instead of
 /// overwriting the desktop's newer target.
 #[test]
