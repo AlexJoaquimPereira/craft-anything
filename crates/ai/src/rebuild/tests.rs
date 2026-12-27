@@ -5225,11 +5225,12 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
     assert!(ran, "it is checked again");
 }
 
-/// Repeated concurrent session changes can overtake every optimistic turn-end read; the refresh
-/// leaves the saved finding on disk for the next refresh instead of reading under the lock.
+/// Repeated concurrent session changes can overtake more optimistic turn-end reads than the
+/// first retry bound; the refresh keeps retrying outside the lock until it publishes.
 #[test]
-fn a_contended_turn_end_refresh_leaves_findings_for_later() {
+fn a_contended_turn_end_refresh_retries_until_it_publishes() {
     use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
@@ -5240,12 +5241,15 @@ fn a_contended_turn_end_refresh_leaves_findings_for_later() {
     project.store_unknown(&unknown).unwrap();
     let engine = w.engine.clone();
     let contender = engine.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
     refresh_investigation_with(&engine, &ws, move || {
-        let _ = contender.session().project_mut();
+        if hook_calls.fetch_add(1, Ordering::SeqCst) < 8 {
+            let _ = contender.session().project_mut();
+        }
     });
-    assert!(w.engine.session().unknown(&unknown.id).is_none(), "the contended turn-end refresh leaves the finding on disk");
-    refresh_investigation(&engine, &ws);
-    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+    assert_eq!(calls.load(Ordering::SeqCst), 9, "the refresh retries past the first eight refusals");
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown), "the turn-end refresh publishes before returning");
 }
 
 /// #1734 review: a tool finished while another held the session, so the investigation view waited

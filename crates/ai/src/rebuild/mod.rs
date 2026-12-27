@@ -2618,9 +2618,9 @@ fn refresh_before_leaving_with(
 
 /// Read the investigation again after the builder's tools changed it; a view refresh, so a
 /// failure is only logged. File reads and hashing happen before taking the session lock, and
-/// another call changing the session meanwhile makes the refresh prepare again; after repeated
-/// contention it leaves the saved findings on disk for the next refresh instead of reading under
-/// the session lock.
+/// another call changing the session meanwhile makes the refresh prepare again. It keeps
+/// retrying outside the lock until the refreshed view can be published, so a finished turn leaves
+/// the open project current.
 fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
     refresh_investigation_with(engine, ws, || {});
 }
@@ -2628,8 +2628,8 @@ fn refresh_investigation(engine: &Arc<Engine>, ws: &Workspace) {
 /// The retry loop behind [`refresh_investigation`]. `after_prepare` runs after each optimistic
 /// read and before its session-locked apply, so tests can interleave a session change.
 fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_prepare: impl FnMut()) {
-    const TRIES: usize = 8;
-    for _ in 0..TRIES {
+    let mut refusals = 0usize;
+    loop {
         let RefreshStart::Ready(seed, project) = refresh_start(engine, ws, false) else {
             return;
         };
@@ -2641,12 +2641,19 @@ fn refresh_investigation_with(engine: &Arc<Engine>, ws: &Workspace, mut after_pr
             }
         };
         after_prepare();
-        let mut session = engine.session();
-        if session.apply_project_refresh(prepared, &seed) {
+        let applied = {
+            let mut session = engine.session();
+            session.apply_project_refresh(prepared, &seed)
+        };
+        if applied {
             return;
         }
+        refusals += 1;
+        if refusals == 8 {
+            log::warn!("The investigation refresh is still contended; retrying outside the session lock.");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    log::warn!("Left the investigation refresh for the next refresh: the session kept changing.");
 }
 
 /// What the tools working for the builder say that the feed hasn't shown yet (a decompile waiting
