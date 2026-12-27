@@ -193,17 +193,21 @@ impl SharedConversation {
                                     }
                                 }
                                 Some(Ok(ProjectRefreshOutcome::Changed)) => {
-                                    refresh_changed_tries += 1;
+                                    if refresh_changed_tries < SHARED_REFRESH_CHANGED_TRIES {
+                                        refresh_changed_tries += 1;
+                                    }
                                     if refresh_changed_tries >= SHARED_REFRESH_CHANGED_TRIES {
-                                        refresh_changed_tries = 0;
-                                        match refresh_pending_under_lock(&engine, root.as_deref()) {
-                                            Ok(_) => {
+                                        match try_refresh_pending_under_lock(&engine, root.as_deref()) {
+                                            Ok(Some(_)) => {
                                                 refresh_pending = false;
                                                 refresh_root = None;
+                                                refresh_changed_tries = 0;
                                             }
+                                            Ok(None) => {}
                                             Err(error) => {
                                                 refresh_pending = false;
                                                 refresh_root = None;
+                                                refresh_changed_tries = 0;
                                                 queue_refresh_error(
                                                     &mut held_events,
                                                     AgentEvent::Error {
@@ -294,6 +298,21 @@ fn refresh_pending_under_lock(engine: &Engine, root: Option<&std::path::Path>) -
     let Some(root) = root else { return Ok(false) };
     let target = craft_anything_engine::workspace::normalized(root);
     let mut session = engine.session();
+    publish_pending_refresh(&mut session, &target)
+}
+
+/// Try to publish a pending refresh without waiting for the session lock. Returns `None` when the
+/// session is busy, so the caller keeps the pending refresh and handles commands.
+fn try_refresh_pending_under_lock(engine: &Engine, root: Option<&std::path::Path>) -> Result<Option<bool>, ToolError> {
+    let Some(root) = root else { return Ok(Some(false)) };
+    let target = craft_anything_engine::workspace::normalized(root);
+    let Some(mut session) = engine.try_session() else { return Ok(None) };
+    publish_pending_refresh(&mut session, &target).map(Some)
+}
+
+/// Read and apply the open target project's refresh; returns `false` without reading when another
+/// project or none is open.
+fn publish_pending_refresh(session: &mut craft_anything_engine::Session, target: &std::path::Path) -> Result<bool, ToolError> {
     if session.project.as_ref().is_none_or(|project| craft_anything_engine::workspace::normalized(&project.root) != target) {
         return Ok(false);
     }
@@ -580,6 +599,31 @@ mod tests {
             SHARED_REFRESH_CHANGED_TRIES,
             "the retry bound ends in the lock fallback"
         );
+    }
+
+    /// A busy lock fallback keeps the pending refresh and fallback eligibility while the worker
+    /// still consumes Quit, instead of blocking on the session lock.
+    #[cfg(unix)]
+    #[test]
+    fn contended_shared_refresh_keeps_handling_commands_while_the_session_is_busy() {
+        use std::sync::atomic::Ordering;
+
+        let mut fixture = gated_shared_chat();
+        let engine = fixture.engine.clone();
+        let unknown_id = fixture.unknown.id.clone();
+        let finishes_before = fixture.signals.quit_finish.load(Ordering::SeqCst);
+        fixture.signals.forced_changes.store(usize::MAX, Ordering::SeqCst);
+        let held = engine.session();
+        std::fs::write(&fixture.go, b"").unwrap();
+        wait_for(
+            || usize::MAX - fixture.signals.forced_changes.load(Ordering::SeqCst) >= SHARED_REFRESH_CHANGED_TRIES,
+            "the worker did not reach the busy fallback",
+        );
+        assert!(fixture.chat.as_ref().unwrap().is_busy(), "the pending refresh keeps the chat busy");
+        drop(fixture.chat.take());
+        wait_for(|| fixture.signals.quit_finish.load(Ordering::SeqCst) > finishes_before, "the busy fallback blocked Quit");
+        drop(held);
+        wait_for(|| engine.session().unknown(&unknown_id).is_some(), "the closing chat did not publish its retained refresh once the session was free");
     }
 
     /// A non-timeout refresh read error is reported before the held completion and releases all
