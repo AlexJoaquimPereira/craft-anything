@@ -5389,7 +5389,9 @@ fn a_note_relay_error_still_publishes_the_leaving_refresh() {
 
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "Site", "Build it", TargetRef::None).unwrap();
+    let desktop = Engine::shared(craft_anything_engine::Session::isolated(&d.path().join("cfg")), Vec::new());
     let mut w = check_worker(&ws, false);
+    w.engine = desktop.for_a_run(craft_anything_engine::testing::session);
     w.attach(&ws).unwrap();
     let project = Project::open(&ws.investigation_dir()).unwrap();
     let unknown = Unknown::new("Saved by the finished tool", "storage", Severity::Medium);
@@ -5397,7 +5399,7 @@ fn a_note_relay_error_still_publishes_the_leaving_refresh() {
     let (locked_tx, locked_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let (released_tx, released_rx) = mpsc::channel();
-    let engine = w.engine.clone();
+    let engine = desktop.clone();
     let holder = std::thread::spawn(move || {
         let _held = engine.session();
         locked_tx.send(()).unwrap();
@@ -5423,9 +5425,9 @@ fn a_note_relay_error_still_publishes_the_leaving_refresh() {
     holder.join().unwrap();
     assert_eq!(error.code, ErrorCode::FileError);
     assert_eq!(
-        w.engine.session().unknown(&unknown.id),
+        desktop.session().unknown(&unknown.id),
         Some(&unknown),
-        "the leaving refresh published the finished tool's finding before the note error ended the turn"
+        "the leaving refresh published the finished tool's finding to the desktop before the note error ended the turn"
     );
 }
 
