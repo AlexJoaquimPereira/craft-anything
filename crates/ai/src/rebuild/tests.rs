@@ -5544,6 +5544,32 @@ fn a_contended_turn_end_refresh_honors_its_deadline_and_cancellation() {
     assert!(w.engine.session().unknown(&unknown.id).is_none());
 }
 
+/// A prepared refresh for one engine's session is not swapped into a different shown engine
+/// whose session happens to have the same root and refresh version.
+#[test]
+fn a_pending_refresh_is_not_applied_to_a_different_shown_engine() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let project = Project::create(&ws.investigation_dir(), "Arena", Purpose::default()).unwrap();
+    let engine_a = Arc::new(Engine::new(craft_anything_engine::Session::isolated(&d.path().join("a"))));
+    let engine_b = Arc::new(Engine::new(craft_anything_engine::Session::isolated(&d.path().join("b"))));
+    engine_a.open_project(project.clone()).unwrap();
+    engine_b.open_project(project.clone()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Only in the other engine's prepared snapshot", "storage", craft_anything_evidence::Severity::Medium);
+    let latest = Project::open(&ws.investigation_dir()).unwrap();
+    latest.store_unknown(&unknown).unwrap();
+    let seed = Box::new(engine_b.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+    std::fs::remove_dir_all(ws.investigation_dir().join("unknowns")).unwrap();
+    let mut pending = Some(PendingRefresh { engine: engine_b.clone(), seed, prepared });
+    refresh_before_leaving_with(&engine_a, &ws, &mut pending, Instant::now() + Duration::from_secs(5), || {});
+    assert!(pending.is_none());
+    assert!(engine_a.session().unknown(&unknown.id).is_none(), "engine A must use its own read, not engine B's prepared snapshot");
+    assert!(engine_b.session().unknown(&unknown.id).is_none(), "engine B's prepared snapshot was never applied either");
+}
+
 /// #1746 review: a stop isn't held up by a tool that keeps the session for longer, as a decompile
 /// waiting on Ghidra can; the view's refresh is given up.
 #[test]

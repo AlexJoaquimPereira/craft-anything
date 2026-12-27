@@ -2387,11 +2387,12 @@ impl Worker {
             if refresh && pending_refresh.is_none() {
                 // Read and hash outside the session lock; this turn loop waits for the read, but
                 // other tools can keep using the session meanwhile.
-                match refresh_start(&self.shown(), ws, true) {
+                let engine = self.shown();
+                match refresh_start(&engine, ws, true) {
                     RefreshStart::NotOpen => refresh = false,
                     RefreshStart::Busy => {}
                     RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read(project, &seed) {
-                        Ok(prepared) => pending_refresh = Some(PendingRefresh { seed, prepared }),
+                        Ok(prepared) => pending_refresh = Some(PendingRefresh { engine, seed, prepared }),
                         Err(error) => {
                             log::warn!("Couldn't refresh the investigation: {}", error.message);
                             refresh = false;
@@ -2400,7 +2401,9 @@ impl Worker {
                 }
             }
             if let Some(pending) = pending_refresh.take() {
-                if let Some(mut session) = self.shown().try_session() {
+                if !Arc::ptr_eq(&pending.engine, &self.shown()) {
+                    // The shown engine changed while the refresh was read; prepare again for it.
+                } else if let Some(mut session) = pending.engine.try_session() {
                     if session.apply_project_refresh(pending.prepared, &pending.seed) {
                         refresh = false;
                     }
@@ -2540,6 +2543,8 @@ fn left_notes_are_a_request(ws: &mut Workspace) {
 
 /// A project refresh whose files were read outside the session lock and which is ready to swap in.
 struct PendingRefresh {
+    /// The engine whose session prepared this refresh; it is only applied to that session.
+    engine: Arc<Engine>,
     seed: Box<ProjectRefreshSeed>,
     prepared: PreparedProjectRefresh,
 }
@@ -2586,6 +2591,9 @@ fn refresh_before_leaving_with(
     until: Instant,
     mut after_prepare: impl FnMut(),
 ) {
+    if pending_refresh.as_ref().is_some_and(|pending| !Arc::ptr_eq(&pending.engine, engine)) {
+        *pending_refresh = None;
+    }
     loop {
         if pending_refresh.is_none() {
             if Instant::now() >= until {
@@ -2598,7 +2606,7 @@ fn refresh_before_leaving_with(
                 RefreshStart::Ready(seed, project) => match PreparedProjectRefresh::read_until(project, &seed, until) {
                     Ok(prepared) => {
                         after_prepare();
-                        *pending_refresh = Some(PendingRefresh { seed, prepared });
+                        *pending_refresh = Some(PendingRefresh { engine: engine.clone(), seed, prepared });
                     }
                     Err(error) => {
                         log::warn!("Couldn't refresh the investigation: {}", error.message);
@@ -2608,7 +2616,7 @@ fn refresh_before_leaving_with(
             }
         }
         if let Some(pending) = pending_refresh.take() {
-            if let Some(mut session) = engine.try_session() {
+            if let Some(mut session) = pending.engine.try_session() {
                 if session.apply_project_refresh(pending.prepared, &pending.seed) {
                     break;
                 }
