@@ -116,6 +116,15 @@ pub struct Session {
     pub cargo_env: Option<crate::outputs::CargoEnv>,
 }
 
+/// Which project owns the session and which targets it has open. Metadata or record changes keep
+/// it the same; a detach, project switch or target change means a newer desktop action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectOwnership {
+    root: Option<PathBuf>,
+    targets: Vec<TargetId>,
+    active: Option<TargetId>,
+}
+
 /// Session state used to prepare a project refresh without holding the session lock. Keeping its
 /// version lets [`Session::apply_project_refresh`] refuse a snapshot overtaken by another change.
 #[derive(Debug)]
@@ -192,6 +201,16 @@ impl Session {
     /// Record that project-backed session state changed, so any prepared refresh is re-read.
     pub(crate) fn note_project_changed(&mut self) {
         self.project_refresh_version = self.project_refresh_version.wrapping_add(1);
+    }
+
+    /// Snapshot the session's project ownership so an attach retry can yield to a newer desktop
+    /// action instead of overriding it.
+    pub(crate) fn project_ownership(&self) -> ProjectOwnership {
+        ProjectOwnership {
+            root: self.project.as_ref().map(|project| crate::workspace::normalized(&project.root)),
+            targets: self.targets.keys().cloned().collect(),
+            active: self.active.clone(),
+        }
     }
 
     /// The snapshot a refresh may reuse while reading files outside the session lock. It carries

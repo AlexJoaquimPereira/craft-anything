@@ -982,7 +982,9 @@ impl Worker {
         let dir = ws.investigation_dir();
         let mut project = Project::open(&dir).or_else(|_| Project::create(&dir, &ws.manifest.name, Purpose::default()))?;
         if let Some(app) = self.engine.app() {
-            app.open_project(project.clone())?;
+            // Yield the app session when a newer desktop action (detach, project switch or target
+            // change) happened while the attached files were read; the run still has its own.
+            let _ = app.open_project_for_attach(project.clone())?;
             // The app-side open may have reloaded metadata saved while it read (such as a new
             // permission); give this run engine the same current metadata.
             if let Ok(latest) = Project::open(&dir) {

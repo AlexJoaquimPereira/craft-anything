@@ -131,11 +131,14 @@ impl SharedConversation {
                                 Some(Err(error)) => {
                                     refresh_pending = false;
                                     refresh_root = None;
-                                    held_events.push(AgentEvent::Error {
-                                        message: format!("Couldn't refresh the shared investigation: {}", error.message),
-                                        remediation: error.remediation,
-                                        log: None,
-                                    });
+                                    queue_refresh_error(
+                                        &mut held_events,
+                                        AgentEvent::Error {
+                                            message: format!("Couldn't refresh the shared investigation: {}", error.message),
+                                            remediation: error.remediation,
+                                            log: None,
+                                        },
+                                    );
                                 }
                                 None => {
                                     refresh_pending = false;
@@ -177,6 +180,15 @@ impl SharedConversation {
             })
             .map_err(|error| ToolError::internal(format!("Couldn't start the investigation worker: {error}")))?;
         Ok(Self { commands, events, report, busy, session })
+    }
+}
+
+/// Queue a refresh error before the first held turn completion so it belongs to the failed
+/// turn, while leaving other held events where they are.
+fn queue_refresh_error(held_events: &mut Vec<AgentEvent>, error: AgentEvent) {
+    match held_events.iter().position(|event| matches!(event, AgentEvent::TurnDone { .. })) {
+        Some(index) => held_events.insert(index, error),
+        None => held_events.push(error),
     }
 }
 
@@ -316,6 +328,36 @@ mod tests {
         let refreshed = prepare(&engine, &keys, &entry, false, false).unwrap();
         assert_eq!(refreshed.options.cli_context, Some(crate::config::CliContext::Long));
         assert_eq!(refreshed.options.cli_reasoning_effort, Some(crate::config::CliReasoningEffort::Max));
+    }
+
+    #[test]
+    fn a_refresh_error_is_queued_before_a_held_completion() {
+        let status = |text: &str| AgentEvent::Status { text: text.into() };
+        let done = || AgentEvent::TurnDone {
+            backend: "test".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: false,
+            cost_usd: None,
+            cost_is_estimate: false,
+        };
+        let error = || AgentEvent::Error { message: "failed".into(), remediation: None, log: None };
+        let mut held = vec![status("before"), done(), status("after")];
+        queue_refresh_error(&mut held, error());
+        let order: Vec<_> = held
+            .iter()
+            .map(|event| match event {
+                AgentEvent::Status { text } => text.as_str(),
+                AgentEvent::TurnDone { .. } => "done",
+                AgentEvent::Error { .. } => "error",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, ["before", "error", "done", "after"]);
+
+        let mut without_done = vec![status("only")];
+        queue_refresh_error(&mut without_done, error());
+        assert!(matches!(without_done.last(), Some(AgentEvent::Error { .. })));
     }
 
     #[cfg(unix)]
