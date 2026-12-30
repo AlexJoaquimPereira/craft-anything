@@ -96,6 +96,11 @@ impl SharedConversation {
                     let mut refresh_root: Option<std::path::PathBuf> = None;
                     let mut active_project: Option<std::path::PathBuf> = None;
                     let mut held_events: Vec<AgentEvent> = Vec::new();
+                    // The key state the conversation was made with, compared in memory only:
+                    // a key entered after a held-back notice must reach the retry, and a key
+                    // since removed or held back must stop being sent. Never in the JSON
+                    // context, which is not a place for credential values.
+                    let mut auth: Option<(Option<String>, Option<String>, Option<String>)> = None;
                     loop {
                         match requests.recv_timeout(Duration::from_millis(25)) {
                             Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
@@ -116,12 +121,14 @@ impl SharedConversation {
                                     Ok(mut spec) => {
                                         active_project = spec.project.clone();
                                         let next = json!({"project": spec.project, "targets": spec.targets, "deep": spec.deep, "options": spec.options});
-                                        if context.as_ref() != Some(&next) {
+                                        let next_auth = (spec.key.clone(), spec.key_notice.clone(), spec.key_destination.clone());
+                                        if context.as_ref() != Some(&next) || auth.as_ref() != Some(&next_auth) {
                                             if continues(context.as_ref(), &next) {
                                                 spec.resume = conversation.as_ref().and_then(|conversation| conversation.session_id());
                                             }
                                             conversation = Some(super::conversation(spec));
                                             context = Some(next);
+                                            auth = Some(next_auth);
                                         }
                                     }
                                     Err(error) => {
@@ -353,7 +360,7 @@ fn prepare(engine: &Engine, keys: &crate::KeyStore, entry: &BackendEntry, beginn
     spec.targets = targets;
     spec.deep = !session.clean_room();
     spec.logs = Some(crate::failure_log::dir_in(&session.config_dir()));
-    spec.key = acp::key_for(keys, &spec.config.model, &spec.config.name, spec.config.kind);
+    (spec.key, spec.key_notice, spec.key_destination) = acp::key_lookup(keys, entry);
     spec.cost_totals = Some(crate::cli_agents::claude_cost::path_in(&session.config_dir()));
     Ok(spec)
 }

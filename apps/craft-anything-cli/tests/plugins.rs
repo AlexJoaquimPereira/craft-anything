@@ -6,7 +6,13 @@ use serde_json::Value;
 use std::time::Duration;
 
 fn cli(args: &[&str], config: &std::path::Path) -> Output {
-    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", config).timeout(Duration::from_secs(120)).run().unwrap()
+    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(args)
+        .env("CRAFT_ANYTHING_CONFIG_DIR", config)
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+        .timeout(Duration::from_secs(120))
+        .run()
+        .unwrap()
 }
 
 #[test]
@@ -14,9 +20,14 @@ fn an_mcp_server_becomes_a_toolset_of_proxied_tools() {
     let cfg = tempfile::tempdir().unwrap();
     let projects = tempfile::tempdir().unwrap();
     let exe = env!("CARGO_BIN_EXE_craft-anything-cli");
+    let root = projects.path().to_str().unwrap().to_string();
+    // JSON string syntax is valid TOML basic-string syntax for these values, so a path with a quote
+    // or a backslash in it can't break the file. The command and the arguments are rendered that way.
+    let command = serde_json::to_string(exe).unwrap();
+    let args = serde_json::to_string(&["mcp", "--all-tools", "--automation-read-root", root.as_str(), "--automation-write-root", root.as_str()]).unwrap();
     std::fs::write(
         cfg.path().join("config.toml"),
-        format!("version = 1\n\n[[plugins.mcp]]\nid = \"selfmcp\"\nname = \"Itself\"\ncommand = '{exe}'\nargs = [\"mcp\", \"--all-tools\"]\nconsent = false\n"),
+        format!("version = 1\n\n[[plugins.mcp]]\nid = \"selfmcp\"\nname = \"Itself\"\ncommand = {command}\nargs = {args}\nconsent = false\n"),
     )
     .unwrap();
 

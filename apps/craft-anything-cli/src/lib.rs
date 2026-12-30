@@ -107,8 +107,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the MCP server on stdin/stdout.
+    /// Run the MCP server on stdin/stdout. It needs `--automation-read-root` and `--automation-write-root`,
+    /// and refuses a file path outside them.
     Mcp {
+        /// A folder the server may read: a tool's input files, the target and the project. Repeat it
+        /// for each folder. Must exist; symlinks are followed to where they point.
+        #[arg(long = "automation-read-root", value_name = "DIR", required = true)]
+        automation_read_roots: Vec<PathBuf>,
+        /// The one folder the server may write: outputs, and the project and its inbox. Must exist.
+        /// Give it once; it is separate from the read folders, so a read folder isn't writable.
+        #[arg(long = "automation-write-root", value_name = "DIR", required = true)]
+        automation_write_root: PathBuf,
         /// List every tool instead of the Essentials plus enabled toolsets.
         #[arg(long)]
         all_tools: bool,
@@ -153,6 +162,9 @@ pub enum Command {
         /// Write to this file instead of printing to stdout.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Replace the file given to --out when it already exists. Never replaces an open target or a file in the project folder.
+        #[arg(long, requires = "out")]
+        overwrite: bool,
         /// Leave out the evidence-ledger appendix.
         #[arg(long)]
         no_evidence: bool,
@@ -412,7 +424,7 @@ impl Context {
     pub fn mcp_command(&self) -> Result<Vec<String>, ToolError> {
         match &self.mcp_command {
             Some(command) => Ok(command.clone()),
-            None => craft_anything_setup::default_command(),
+            None => craft_anything_setup::default_command_for(&self.host().home),
         }
     }
 
@@ -475,6 +487,65 @@ pub fn make_engine_in(context: &Context, project: Option<&Path>, deep_for_run: O
     let mut layer_tools = craft_anything_ai::tools();
     layer_tools.extend(craft_anything_setup::tools::specs());
     Ok(Engine::shared_with(session, layer_tools, plugins))
+}
+
+/// The project and the inbox `mcp` opens at startup must be inside the automation roots, read and
+/// write, since the server writes to both. A path that doesn't exist yet is checked where it would
+/// be. Returns the message for the usage error. This runs before the engine is created, so a refused
+/// start creates nothing. The shared targets are checked later, by [`check_mcp_targets`].
+fn check_mcp_paths(roots: &craft_anything_engine::automation::AutomationRoots, project: Option<&Path>, inbox: Option<&Path>) -> Result<(), String> {
+    use craft_anything_engine::automation::Access;
+    let both = |p: &Path| roots.contains(Access::Read, p) && roots.contains(Access::Write, p);
+    if let Some(p) = project.filter(|p| !both(p)) {
+        return Err(format!("--project {} must be inside both --automation-read-root and --automation-write-root", p.display()));
+    }
+    if let Some(p) = inbox.filter(|p| !both(p)) {
+        return Err(format!("--inbox {} must be inside both --automation-read-root and --automation-write-root", p.display()));
+    }
+    // The builder's workspace is the inbox's parent, and the `build_*` tools confine their paths
+    // to that workspace rather than naming them at the MCP boundary. The parent must therefore be
+    // inside both roots too, or a build could read and write outside them through its workspace.
+    if let Some(parent) = inbox.and_then(Path::parent).filter(|p| !both(p)) {
+        return Err(format!(
+            "the folder holding --inbox, {}, is the builder's workspace and must be inside both --automation-read-root and --automation-write-root",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this run is Clean room, worked out the way [`make_engine_in`] will: the mode a coding
+/// agent's run was started in, else `--deep`/`--clean-room`, else Settings. Worked out before the
+/// engine exists so a refused start creates no project.
+fn effective_clean_room(context: &Context, deep_for_run: Option<bool>) -> bool {
+    let settings = match &context.config_dir {
+        Some(dir) => Settings::load_from(&dir.join("config.toml")),
+        None => Settings::load(),
+    };
+    let agent_env = std::env::var_os(craft_anything_engine::AGENT_ENV);
+    !craft_anything_engine::cli_run_mode(agent_env.as_deref(), deep_for_run).deep_for_run.unwrap_or(settings.deep_mode)
+}
+
+/// Each shared target `mcp` restores must be inside a read root. Clean room restores a target from
+/// its metadata and reads no file (`TargetContext::open(true)`), so a target whose path no longer
+/// exists (its folder moved or was removed) needs no read root to be restored. A target that exists
+/// is checked as before, in Clean room too, and Deep mode checks every target. Runs before the
+/// engine is created, so a refused start creates no project.
+fn check_mcp_targets(
+    roots: &craft_anything_engine::automation::AutomationRoots,
+    targets: &[craft_anything_engine::target::TargetContext],
+    clean_room: bool,
+) -> Result<(), String> {
+    use craft_anything_engine::automation::Access;
+    for target in targets {
+        if clean_room && std::fs::symlink_metadata(&target.path).is_err() {
+            continue;
+        }
+        if !roots.contains(Access::Read, &target.path) {
+            return Err(format!("the shared target {} must be inside an --automation-read-root", target.path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn open_or_create_project(dir: &Path) -> Result<Project, ToolError> {
@@ -675,11 +746,32 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 _ => 0,
             }
         }
-        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
+        Command::Mcp { automation_read_roots, automation_write_root, all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
             // The server reads the process's standard input and answers on its standard output
             // (the binary's, protocol only): a given input would be ignored and the real one waited on.
             if !cli.context.process_stdio || cli.context.stdin.is_some() {
                 return usage(io, UsageError::McpNeedsProcessStdio);
+            }
+            // The roots come first: a bad root or a path outside them stops the start before any
+            // engine, project or inbox is created.
+            let roots = match craft_anything_engine::automation::AutomationRoots::new(automation_read_roots, automation_write_root) {
+                Ok(roots) => roots,
+                Err(e) => return usage(io, UsageError::Automation(e.message)),
+            };
+            // Share target metadata without reading original files in Clean room.
+            let targets: Result<Vec<craft_anything_engine::target::TargetContext>, _> = targets.iter().map(|target| serde_json::from_str(target)).collect();
+            let targets = match targets {
+                Ok(targets) => targets,
+                Err(error) => {
+                    errln!(io, "craft-anything mcp: Invalid shared target: {error}");
+                    return 1;
+                }
+            };
+            if let Err(message) = check_mcp_paths(&roots, cli.project.as_deref(), inbox.as_deref()) {
+                return usage(io, UsageError::Automation(message));
+            }
+            if let Err(message) = check_mcp_targets(&roots, &targets, effective_clean_room(&cli.context, cli.deep_for_run())) {
+                return usage(io, UsageError::Automation(message));
             }
             let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
                 Ok(e) => e,
@@ -689,7 +781,14 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 }
             };
             if let Some(dir) = inbox {
-                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir.clone())));
+                // Store the inbox by its resolved parent, so the builder's workspace stays the folder
+                // startup checked inside the roots even if a link on the given path is later
+                // redirected elsewhere.
+                let dir = match (dir.parent().and_then(|parent| std::fs::canonicalize(parent).ok()), dir.file_name()) {
+                    (Some(parent), Some(name)) => parent.join(name),
+                    _ => dir.clone(),
+                };
+                engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(dir)));
                 // A builder can generate game assets with the person's keys (one per asset
                 // provider), read here from the keychain so none appears on a command line or in
                 // a log.
@@ -698,12 +797,7 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
                 engine.session().ext.insert(Arc::new(keys));
             }
             let mut opts = craft_anything_mcp::ServerOptions::from_env();
-            // Share target metadata without reading original files in Clean room.
-            let targets: Result<Vec<craft_anything_engine::target::TargetContext>, _> = targets.iter().map(|target| serde_json::from_str(target)).collect();
-            let restored = targets
-                .map_err(|error| ToolError::invalid(format!("Invalid shared target: {error}")))
-                .and_then(|targets| engine.session().restore_targets(&targets));
-            if let Err(error) = restored {
+            if let Err(error) = engine.session().restore_targets(&targets) {
                 errln!(io, "craft-anything mcp: {}", error.message);
                 return 1;
             }
@@ -712,6 +806,7 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
             opts.allow_web |= *allow_web;
             opts.allow_capture |= *allow_capture;
             opts.allow_run = cli.allow_run;
+            opts.roots = Some(roots);
             match craft_anything_mcp::serve_stdio(engine, opts) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -726,8 +821,10 @@ fn dispatch(io: &mut Io<'_>, cli: Cli) -> i32 {
         Command::Commands => commands(io, &cli.context, f),
         Command::Capabilities => capabilities(io, &cli, f),
         Command::Triage { path } => triage(io, &cli, path, f),
-        Command::Report { path, html, out, no_evidence } => {
-            report(io, &cli, path.as_deref(), if *html { "html" } else { "markdown" }, out.as_deref(), *no_evidence, f)
+        Command::Report { path, html, out, overwrite, no_evidence } => {
+            let opts =
+                ReportOptions { format: if *html { "html" } else { "markdown" }, out_file: out.as_deref(), overwrite: *overwrite, no_evidence: *no_evidence };
+            report(io, &cli, path.as_deref(), &opts, f)
         }
         Command::Chat(a) => ai_cmd::chat(io, &cli, a),
         Command::Rebuild(a) => rebuild_cmd::rebuild(io, &cli, a),
@@ -828,8 +925,12 @@ fn with_target(
     params.insert("path".into(), json!(abs));
     engine.call("core_target_open", Value::Object(params), call_options(cli, cancel))?;
     let out = op();
-    let _ = engine.call("core_target_close", json!({}), call_options(cli, cancel));
-    out
+    // A close that can't save the target's annotations is an error, not something to drop silently.
+    let closed = engine.call("core_target_close", json!({}), call_options(cli, cancel));
+    match (out, closed) {
+        (Ok(_), Err(error)) => Err(error),
+        (out, _) => out,
+    }
 }
 
 fn triage(io: &mut Io<'_>, cli: &Cli, path: &str, f: Format) -> i32 {
@@ -858,7 +959,15 @@ fn triage(io: &mut Io<'_>, cli: &Cli, path: &str, f: Format) -> i32 {
     }
 }
 
-fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file: Option<&Path>, no_evidence: bool, f: Format) -> i32 {
+/// The options of `craft-anything-cli report`, grouped so the handler keeps a short argument list.
+struct ReportOptions<'a> {
+    format: &'a str,
+    out_file: Option<&'a Path>,
+    overwrite: bool,
+    no_evidence: bool,
+}
+
+fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, opts: &ReportOptions<'_>, f: Format) -> i32 {
     let engine = match make_engine_in(&cli.context, cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(io, &e, f),
@@ -866,14 +975,14 @@ fn report(io: &mut Io<'_>, cli: &Cli, path: Option<&str>, format: &str, out_file
     let cancel = interrupt_token(io, &cli.context);
     // The report tool writes the file itself when given an absolute path; otherwise it returns the
     // text and we print it (raw, so the Markdown/HTML is usable directly).
-    let out_abs = match out_file {
+    let out_abs = match opts.out_file {
         Some(p) => match std::path::absolute(p) {
             Ok(a) => Some(a),
             Err(e) => return fail(io, &ToolError::io(p.display(), e), f),
         },
         None => None,
     };
-    let mut params = json!({"format": format, "include_evidence": !no_evidence});
+    let mut params = json!({"format": opts.format, "include_evidence": !opts.no_evidence, "overwrite": opts.overwrite});
     if let (Some(a), Some(m)) = (&out_abs, params.as_object_mut()) {
         m.insert("path".into(), json!(a));
     }

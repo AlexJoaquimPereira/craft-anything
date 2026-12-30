@@ -185,6 +185,13 @@ pub trait AgentAdapter: Send + Sync {
     fn streams_json(&self) -> bool {
         true
     }
+    /// The stream ends with a success terminal event, the one [`StreamParser::saw_result`] records.
+    /// A clean exit without it is a turn that stopped before its end. Off by default: an output with
+    /// no such event (plain text, or a stream whose end isn't known) has a clean exit as its only
+    /// evidence of completion.
+    fn expects_terminal_result(&self) -> bool {
+        false
+    }
     /// Events for one parsed JSON line.
     fn parse(&self, _p: &mut StreamParser, _v: &Value) -> Vec<AgentEvent> {
         Vec::new()
@@ -434,12 +441,12 @@ impl AgentAdapter for Plain {
 }
 
 /// Claude Code settings with one PostToolUse hook, run after every tool call: our CLI hands over
-/// the notes waiting in `dir` (`craft-anything-cli builder-notes <dir>`). Paths use forward
-/// slashes and quotes so the hook's shell reads them the same on every platform.
+/// the notes waiting in `dir` (`craft-anything-cli builder-notes <dir>`). The hook has `args`, so
+/// Claude Code starts the CLI itself with no shell, and `$(..)`, backticks and quotes in a project
+/// folder name are never run.
 pub fn notes_hook_settings(cli: &str, dir: &std::path::Path) -> String {
-    let fwd = |s: &str| s.replace('\\', "/");
-    let command = format!("\"{}\" builder-notes \"{}\"", fwd(cli), fwd(&dir.display().to_string()));
-    json!({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]}}).to_string()
+    let hook = json!({"type": "command", "command": cli, "args": ["builder-notes", dir.display().to_string()], "timeout": 10});
+    json!({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [hook]}]}}).to_string()
 }
 
 /// Claude Code's tools that change something or reach outside, refused for a question.
@@ -566,6 +573,9 @@ impl ClaudeCode {
 }
 
 impl AgentAdapter for ClaudeCode {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["claude-code", "claude"]
     }
@@ -1053,6 +1063,9 @@ pub fn claude_handoff(saved: &str, max: usize) -> Option<String> {
 pub struct Codex;
 
 impl AgentAdapter for Codex {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["codex"]
     }
@@ -1410,6 +1423,9 @@ const CODEX_NEEDS_APPROVAL: &str = "requires approval, but approval policy is ne
 pub struct GeminiCli;
 
 impl AgentAdapter for GeminiCli {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["gemini-cli", "gemini"]
     }

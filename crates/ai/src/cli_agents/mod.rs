@@ -83,6 +83,37 @@ pub fn replaced_program(options: &BackendOptions, program: &str) -> Option<Strin
     (path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !path.exists()).then(|| saved.to_string())
 }
 
+/// The executable a local coding agent's key is bound to: the files that start for this backend
+/// (see [`program_of`] and `which::launch_files`), each as a canonical absolute path, so the usual
+/// program, its bare name, its full path and a symlink to the same file all name one key, and
+/// another file names another. A Windows npm shim is not itself what runs, so its target (and the
+/// interpreter that runs it) is named instead: a shim edited to run another target is another
+/// destination, though the shim's own path is unchanged. `None` when those files aren't on this
+/// computer, and for a relative program path (`bin/devin`, `./devin`, `~/devin`): the agent starts
+/// in the project folder, so such a path names another file in each project. `search` is the
+/// search path the name is looked up on.
+pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Option<String> {
+    let configured = options.command.as_deref().map(str::trim).unwrap_or_default();
+    let configured_path = Path::new(configured);
+    let relative = configured_path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !configured_path.is_absolute();
+    if relative {
+        return None;
+    }
+    let program = program_in_with_desktop(config, options, search.clone(), desktop_candidate).ok()?;
+    let found = craft_anything_platform::which::which_in(&program, search.clone()).into_iter().next()?;
+    let files = craft_anything_platform::which::launch_files(&found, search);
+    let mut named = Vec::with_capacity(files.len());
+    for file in files {
+        named.push(std::fs::canonicalize(file).ok()?.into_os_string().into_string().ok()?);
+    }
+    // One file is named as it always was, so a key saved for a plain executable keeps working.
+    // Several are length-prefixed, so no pair of paths can spell another set of files.
+    Some(match named.as_slice() {
+        [only] => only.clone(),
+        _ => named.iter().map(|path| format!("{}:{path}", path.len())).collect::<Vec<_>>().join("|"),
+    })
+}
+
 /// Resolve saved commands locally through the shared lookup, but leave SSH commands untouched.
 fn program_in(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Result<String, ToolError> {
     program_in_with_desktop(config, options, search, desktop_candidate)
@@ -464,15 +495,23 @@ pub struct McpCommand {
 }
 
 impl McpCommand {
-    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`). Remote runs
-    /// use the name on the remote PATH and have no local project or inbox.
-    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>) -> McpCommand {
+    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`), with the
+    /// automation roots (rule 18): `read_roots` and `write_root` are the folders this run's server may
+    /// use (see [`automation_folders`]). Remote runs use the name on the remote PATH and have no local
+    /// project, inbox or targets; their roots are `.`, the remote server's own working folder, since
+    /// this computer's folders mean nothing there.
+    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>, read_roots: &[PathBuf], write_root: &Path) -> McpCommand {
         let command = if remote {
             "craft-anything-cli".to_string()
         } else {
             craft_anything_platform::self_cli_path().map(|p| p.display().to_string()).unwrap_or_else(|| "craft-anything-cli".to_string())
         };
         let mut args = vec!["mcp".to_string()];
+        if remote {
+            args.extend(automation_root_args(&[PathBuf::from(".")], Path::new(".")));
+        } else {
+            args.extend(automation_root_args(read_roots, write_root));
+        }
         if let Some(p) = project.filter(|_| !remote) {
             args.push("--project".into());
             args.push(p.display().to_string());
@@ -486,15 +525,80 @@ impl McpCommand {
     }
 }
 
+/// The `--automation-read-root` (one per folder) and `--automation-write-root` arguments.
+fn automation_root_args(read_roots: &[PathBuf], write_root: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in read_roots {
+        args.extend(["--automation-read-root".to_string(), root.display().to_string()]);
+    }
+    args.extend(["--automation-write-root".to_string(), write_root.display().to_string()]);
+    args
+}
+
+/// The folders a local run's MCP server may read and write. The write root is the folder the run
+/// writes into: for a builder, the folder that holds its investigation and its inbox (the builder's
+/// project, since the inbox is beside the investigation, not inside it), else the working folder.
+/// The read roots are the write root, the project, the inbox, the working folder and the folder each
+/// shared target really is in (a link is followed first). Only folders that exist are used, since
+/// the server refuses a root that doesn't (and this never creates one). Without an existing candidate
+/// for the write root, the current folder, else the temp folder.
+fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
+    let builder_project = spec.builder.as_ref().and_then(|b| b.investigation.as_deref()).and_then(Path::parent);
+    let write_root = [builder_project, project, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(std::env::temp_dir);
+    // A target opened through a link is read where the link points, so its folder is the resolved
+    // target's. A target that doesn't exist contributes no folder: it is read from its metadata only.
+    let target_folders: Vec<PathBuf> = spec
+        .targets
+        .iter()
+        .rev()
+        .take(128)
+        .filter_map(|t| std::fs::canonicalize(&t.path).ok())
+        // A directory target's folder is itself (a filesystem root has no parent to take).
+        .filter_map(|resolved| if resolved.is_dir() { Some(resolved) } else { resolved.parent().map(Path::to_path_buf) })
+        .collect();
+    let mut read_roots: Vec<PathBuf> = Vec::new();
+    for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .chain(target_folders.iter().map(PathBuf::as_path))
+    {
+        if folder.is_dir() && !read_roots.iter().any(|r| r == folder) {
+            read_roots.push(folder.to_path_buf());
+        }
+    }
+    (read_roots, write_root)
+}
+
+/// The remedy for a helper that is missing or broken in a release build.
+const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
+
+/// The error for a build whose app has no `craft-anything-cli` beside it. The GUI-only nightly
+/// packages don't ship the helper, so reinstalling would only bring back the same nightly.
+fn missing_helper_error(nightly: bool) -> ToolError {
+    if nightly {
+        return ToolError::new(
+            ErrorCode::EngineMissing,
+            "Building isn't available in nightly builds yet: this nightly doesn't include Craft Anything's helper program (craft-anything-cli), so the builder can't start.",
+        )
+        .with_remediation("Use a release build of Craft Anything to build. On Linux, the nightly AppImage or .deb also includes the helper.");
+    }
+    ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
+        .with_remediation(REINSTALL)
+}
+
 /// Whether the `craft-anything-cli` a builder's tool server runs from (None: there isn't one) can
 /// start. Without it Claude Code stops at its first approval with a stack trace (#91). A check
 /// that ran out of time says nothing about the program, so the build goes ahead. Stopping the
 /// build ends the check, as `ErrorCode::Cancelled`.
 pub fn cli_can_start(cli: Option<&Path>, stop: &CancelToken) -> Result<(), ToolError> {
-    const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
     let Some(cli) = cli else {
-        return Err(ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
-            .with_remediation(REINSTALL));
+        return Err(missing_helper_error(craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly)));
     };
     let failed = |why: String| {
         ToolError::new(ErrorCode::EngineMissing, format!("Craft Anything's helper program at {} wouldn't start: {why}", cli.display()))
@@ -993,6 +1097,12 @@ pub struct CliSpec {
     /// The backend's stored API key, for an ACP agent that asks the host to authenticate before a
     /// session opens (Devin). None for agents that sign in some other way.
     pub key: Option<String>,
+    /// Why a saved agent key is held back (see `acp::key_lookup`), shown if the agent refuses
+    /// for want of a key.
+    pub key_notice: Option<String>,
+    /// The destination `key` was checked against (see `acp::key_lookup`), rechecked at every
+    /// ACP process start.
+    pub key_destination: Option<String>,
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
@@ -1020,10 +1130,12 @@ pub struct Builder {
 /// Our MCP server for `spec`, in the run's mode whatever the saved settings say; a builder's lists
 /// every tool in Deep mode.
 fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
-    let mut mcp = match &spec.builder {
-        Some(b) => McpCommand::local_or_remote(remote, b.investigation.clone(), Some(b.inbox.clone())),
-        None => McpCommand::local_or_remote(remote, spec.project.clone(), None),
+    let (project, inbox) = match &spec.builder {
+        Some(b) => (b.investigation.clone(), Some(b.inbox.clone())),
+        None => (spec.project.clone(), None),
     };
+    let (read_roots, write_root) = automation_folders(spec, project.as_deref(), inbox.as_deref());
+    let mut mcp = McpCommand::local_or_remote(remote, project, inbox, &read_roots, &write_root);
     mcp.args.push(if spec.deep { "--deep" } else { "--clean-room" }.into());
     if spec.deep && spec.builder.is_some() {
         mcp.args.push("--all-tools".into());
@@ -1055,6 +1167,8 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            key_notice: None,
+            key_destination: None,
             command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
             spending_cap: None,
         }
@@ -1122,6 +1236,12 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_preamble(preamble)
             .with_logs(spec.logs.clone())
             .with_auth(auth)
+            .with_key_notice(spec.key_notice.clone())
+            .with_key_destination(
+                spec.key_destination
+                    .clone()
+                    .map(|destination| (crate::BackendEntry { config: spec.config.clone(), options: spec.options.clone() }, destination)),
+            )
             .with_deep(spec.deep),
     )
 }
@@ -1612,16 +1732,29 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // genuine protocol failure (`p.failure`, handled above) and a deadline hit before any result
     // was parsed still are: this never excuses a turn that didn't finish.
     let ended_after_result = p.saw_result && matches!(result.as_ref().err().map(|e| e.code), Some(ErrorCode::Cancelled) | Some(ErrorCode::TimedOut));
+    // An adapter whose stream ends in a terminal result exited cleanly without one: the agent
+    // stopped before its turn was done, so the clean exit isn't taken as completion. Not when the
+    // person stopped it, or an error or a missing session already said why the turn ended.
+    let cut_short = result.as_ref().is_ok_and(|out| out.success)
+        && adapter.expects_terminal_result()
+        && !p.saw_result
+        && !p.said_error
+        && !p.session_missing
+        && p.failure.is_none()
+        && !failed_tools.load(Ordering::SeqCst)
+        && !stop.is_stopped();
     if p.failure.is_none() {
         let failed = match &result {
             Ok(out) if !out.success => Some(TurnFailure::process_exit(out.code)),
+            // Unexplained, and a clean exit, so it's kept as `process_exit(Some(0))` is: not retried.
+            Ok(_) if cut_short => Some(TurnFailure::new(FailureKind::Unknown)),
             Err(e) if e.code != ErrorCode::Cancelled && !ended_after_result => Some(TurnFailure::from_process(e)),
             _ => None,
         };
         *failure.lock().unwrap_or_else(PoisonError::into_inner) = failed;
     }
     let unfinished = match &result {
-        Ok(out) => !out.success,
+        Ok(out) => !out.success || cut_short,
         Err(_) => true,
     };
     // #2431: the agent ended the turn cleanly, but its own count says it read and wrote nothing,
@@ -1640,6 +1773,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         && !p.session_missing
         && p.failure.is_none()
         && !failed_tools.load(Ordering::SeqCst)
+        && !cut_short
         && !stop.is_stopped();
     empty.store(did_nothing, Ordering::SeqCst);
     match result {
@@ -1679,6 +1813,19 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             };
             let why = "The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error.";
             let (path, unsaved) = shown.save(&agent, Some(&kept), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
+            }
+        }
+        // Its stream ended before the terminal result, with a clean exit: the turn didn't finish.
+        Ok(out) if cut_short => {
+            let _ = tx.send(AgentEvent::Error {
+                message: format!("{name} stopped without finishing the turn."),
+                remediation: Some("Try again. If it keeps happening, check the agent in a terminal first.".into()),
+                log: None,
+            });
+            let why = "The agent exited cleanly before the final result of its stream, so its turn didn't finish.";
+            let (path, unsaved) = shown.save(&agent, Some(&out), Some(why));
             if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
                 let _ = tx.send(AgentEvent::Status { text });
             }
@@ -1730,14 +1877,6 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
 }
 
-/// What was kept of an output stream for the log: its start and, when it was longer than its cap,
-/// its end, where a program says why it stopped. Once the end is full, what came between them is
-/// gone; until then it goes on where the start stops, which may be in the middle of a line.
-fn kept_output(start: &[u8], end: &[u8]) -> Vec<u8> {
-    let gap: &[u8] = if end.len() < craft_anything_platform::process::TAIL_KEEP { b"" } else { b"\n[... output left out here ...]\n" };
-    [start, gap, end].concat()
-}
-
 /// What's needed to explain a failed CLI run: the command with the person's message left out, and
 /// where to write the log.
 struct FailureContext {
@@ -1748,6 +1887,8 @@ struct FailureContext {
     backend: String,
     cwd: Option<PathBuf>,
     logs: Option<PathBuf>,
+    /// The credential the run was given, which the log must not show.
+    known_secrets: Vec<String>,
 }
 
 impl FailureContext {
@@ -1774,6 +1915,7 @@ impl FailureContext {
             backend: spec.config.name.clone(),
             cwd: spec.project.clone().filter(|_| host.is_none()),
             logs: spec.logs.clone(),
+            known_secrets: spec.key.iter().cloned().collect(),
         }
     }
 
@@ -1805,8 +1947,9 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
-            stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
+            stdout: out.map(|o| crate::failure_log::kept_output(&o.stdout, &o.stdout_tail, &self.known_secrets)).unwrap_or_default(),
+            stderr: out.map(|o| crate::failure_log::kept_output(&o.stderr, &o.stderr_tail, &self.known_secrets)).unwrap_or_default(),
+            known_secrets: self.known_secrets.clone(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {
@@ -1820,11 +1963,15 @@ impl FailureContext {
         }
     }
 
-    fn exit_event(&self, agent: &str, out: &craft_anything_platform::Output) -> AgentEvent {
+    fn exit_event(&self, agent: &str, captured: &craft_anything_platform::Output) -> AgentEvent {
+        // Hidden before anything is clipped: a clip that cuts through the credential would leave a
+        // fragment of it at the start of a line, where the value itself no longer matches.
+        let out = &self.scrubbed_output(captured);
         let name = display_for(agent);
-        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&self.command));
+        let command = self.scrubbed(&self.command);
+        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&command));
         let excerpt = craft_anything_platform::process::output_excerpt(&out.end_text());
-        let (message, mut remediation) = match self.ssh_failure(out) {
+        let (message, remediation) = match self.ssh_failure(out) {
             Some(f) => {
                 let host = self.host.as_deref().unwrap_or_default();
                 let said = if excerpt.is_empty() { String::new() } else { format!("\n\nssh printed:\n{excerpt}") };
@@ -1832,7 +1979,11 @@ impl FailureContext {
             }
             None => (plain.message, plain.remediation.unwrap_or_default()),
         };
-        let (log, unsaved) = self.save(agent, Some(out), Some(&message));
+        // The agent's stderr, and the command shown, can carry the credential: hide it before the
+        // event is built, since the event sink doesn't scrub.
+        let message = self.scrubbed(&message);
+        let mut remediation = self.scrubbed(&remediation);
+        let (log, unsaved) = self.save(agent, Some(captured), Some(&message));
         if let Some(u) = unsaved {
             remediation.push_str(&format!("\n\n{u}"));
         }
@@ -1845,12 +1996,26 @@ impl FailureContext {
             Some(d) => format!("{}\n{d}", e.message),
             None => e.message.clone(),
         };
+        let message = self.scrubbed(&e.message);
         let (log, unsaved) = self.save_with(agent, None, None, Some(&text));
-        let remediation = match (e.remediation, unsaved) {
+        let remediation = match (e.remediation.map(|r| self.scrubbed(&r)), unsaved) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
             (r, u) => r.or(u),
         };
-        AgentEvent::Error { message: e.message, remediation, log }
+        AgentEvent::Error { message, remediation, log }
+    }
+
+    /// `text` with the run's credential hidden, for anything that goes into an error event.
+    fn scrubbed(&self, text: &str) -> String {
+        crate::failure_log::scrubbed(text, &self.known_secrets)
+    }
+
+    /// `out` with the run's credential hidden in each stream and its kept end, so what is read from
+    /// it (the excerpt, the diagnosis, the message) is already clean before any line is clipped.
+    fn scrubbed_output(&self, out: &craft_anything_platform::Output) -> craft_anything_platform::Output {
+        let (stdout, stdout_tail) = crate::failure_log::scrubbed_parts(&out.stdout, &out.stdout_tail, &self.known_secrets);
+        let (stderr, stderr_tail) = crate::failure_log::scrubbed_parts(&out.stderr, &out.stderr_tail, &self.known_secrets);
+        craft_anything_platform::Output { stdout, stdout_tail, stderr, stderr_tail, ..out.clone() }
     }
 }
 
@@ -3229,6 +3394,61 @@ mod tests {
         assert!(log.is_some());
     }
 
+    /// What the agent printed can carry the credential it was given. The message and the fix shown
+    /// must not, and the rest of what it said must survive.
+    #[test]
+    fn an_exit_event_hides_the_credential_the_agent_printed() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = format!("claude -p {SECRET} --verbose");
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\nreal reason {SECRET} here\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("exit code 3") && message.contains("real reason"), "{message}");
+        assert!(help.contains("first") && help.contains("here"), "{help}");
+    }
+
+    /// An error from a tool can name the credential too; the message and fix shown are scrubbed,
+    /// and ordinary text in them is kept.
+    #[test]
+    fn an_error_event_hides_the_credential_it_names() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        let mut e = ToolError::invalid(format!("The provider rejected {SECRET} as expired"));
+        e.remediation = Some(format!("Check {SECRET} in settings, then try again"));
+        let AgentEvent::Error { message, remediation, .. } = c.error_event("claude-code", e) else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("as expired"), "{message}");
+        assert!(help.contains("in settings, then try again"), "{help}");
+    }
+
+    /// A line too long to show whole is clipped to its last characters. Here the clip falls inside
+    /// the credential, so the piece after the cut is left; no piece of the credential may reach the
+    /// message or the fix shown, and the text after the credential is kept. The value is synthetic.
+    #[test]
+    fn a_credential_split_by_the_line_clip_is_not_shown_in_the_error() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = "claude --verbose".into();
+        let line = format!("{SECRET}{}real reason", " ".repeat(280));
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\n{line}\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        for start in 1..SECRET.len() {
+            let fragment = &SECRET[start..];
+            if fragment.len() < 6 {
+                continue;
+            }
+            assert!(!message.contains(fragment) && !help.contains(fragment), "{fragment} was shown: {message} / {help}");
+        }
+        assert!(message.contains("real reason") && help.contains("real reason"), "the text after the credential was lost: {message} / {help}");
+    }
+
     #[test]
     fn without_a_log_folder_nothing_is_written_and_a_failed_write_is_reported() {
         let ev = context(None, None).exit_event("claude-code", &failed(1, "x"));
@@ -3280,13 +3500,20 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(&b[b.iter().position(|x| x == "--settings").unwrap() + 1]).unwrap();
         let hook = &settings["hooks"]["PostToolUse"][0];
         assert_eq!(hook["matcher"], "*");
-        assert_eq!(hook["hooks"][0]["command"], "\"/opt/ca/craft-anything-cli\" builder-notes \"C:/p/inbox/notes\"");
+        assert_eq!(hook["hooks"][0]["command"], "/opt/ca/craft-anything-cli");
+        assert_eq!(hook["hooks"][0]["args"], serde_json::json!(["builder-notes", r"C:\p\inbox\notes"]));
+        let odd = adapters::notes_hook_settings("/opt/ca/cli", Path::new("/p/$(x)`y`\"z'; w/notes"));
+        let odd: serde_json::Value = serde_json::from_str(&odd).unwrap();
+        assert_eq!(odd["hooks"]["PostToolUse"][0]["hooks"][0]["args"][1], "/p/$(x)`y`\"z'; w/notes");
         let no_hook = build_args(adapter_for("claude-code").as_ref(), &BackendOptions::default(), "q", "PRE", &local, None, Access::Analyse);
         assert!(!no_hook.contains(&"--settings".to_string()));
-        assert!(McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox"))).notes.is_none(), "a remote builder can't reach this computer's files");
-        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()));
+        assert!(
+            McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox")), &[], Path::new("/p")).notes.is_none(),
+            "a remote builder can't reach this computer's files"
+        );
+        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()), &[PathBuf::from("/p")], Path::new("/p"));
         assert!(m.args.windows(2).any(|w| w[0] == "--inbox" && w[1] == "/p/inbox"));
-        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into())).args.contains(&"--inbox".to_string()));
+        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into()), &[], Path::new("/p")).args.contains(&"--inbox".to_string()));
     }
 
     /// #564: in Clean room a chat's reads aren't left to Claude Code's defaults. Its own file, shell
@@ -3386,6 +3613,68 @@ mod tests {
         // A chat's server runs in the chat's mode too, whatever was saved.
         assert!(args(true, false).contains(&"--deep".to_string()) && !args(true, false).contains(&"--all-tools".to_string()));
         assert!(args(false, false).contains(&"--clean-room".to_string()));
+    }
+
+    /// A local builder's server gets the folders it needs as roots: the workspace (its write root),
+    /// the investigation, the inbox once it exists, the working folder and each shared target's folder.
+    /// A folder that doesn't exist yet is left out, so the server doesn't refuse to start.
+    #[test]
+    fn a_local_builder_gets_the_folders_it_needs_as_roots() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let investigation = ws.join("investigation.cany");
+        let app = ws.join("app");
+        let inbox = ws.join("inbox");
+        let shared = dir.path().join("shared");
+        for folder in [&investigation, &app, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(shared.join("target.bin"), b"x").unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(app.clone()));
+        spec.builder = Some(Builder { investigation: Some(investigation.clone()), inbox: inbox.clone() });
+        spec.targets = vec![TargetContext { path: shared.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let values = |flag: &str| -> Vec<PathBuf> { m.args.windows(2).filter(|w| w[0] == flag).map(|w| PathBuf::from(&w[1])).collect() };
+        assert_eq!(values("--automation-write-root"), vec![ws.clone()], "{:?}", m.args);
+        let reads = values("--automation-read-root");
+        // The shared folder's root is canonicalised (the `\\?\` form on Windows), so look for
+        // that spelling rather than the one the folder was written with.
+        let real_shared = std::fs::canonicalize(&shared).unwrap();
+        for folder in [&ws, &investigation, &app, &real_shared] {
+            assert!(reads.contains(folder), "{folder:?} is a read root: {reads:?}");
+        }
+        assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");
+        assert!(reads.iter().all(|r| r.is_dir()), "every root exists: {reads:?}");
+        assert!(m.args.windows(2).any(|w| w[0] == "--project" && w[1] == investigation.display().to_string()));
+    }
+
+    /// A shared target opened through a link is read where the file really is: the server's startup
+    /// resolves the target, so the link's folder as a root would leave the target outside the roots.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_through_a_symlink_gets_the_folder_it_really_is_in_as_a_root() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let real = dir.path().join("real");
+        let links = dir.path().join("links");
+        for folder in [&ws, &real, &links] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(real.join("target.bin"), b"x").unwrap();
+        std::os::unix::fs::symlink(real.join("target.bin"), links.join("target.bin")).unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(ws.clone()));
+        spec.targets = vec![TargetContext { path: links.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let reads: Vec<PathBuf> = m.args.windows(2).filter(|w| w[0] == "--automation-read-root").map(|w| PathBuf::from(&w[1])).collect();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(reads.contains(&real), "the target's resolved folder is a read root: {reads:?}");
+        assert!(!reads.contains(&links), "the link's folder is not: {reads:?}");
     }
 
     #[test]
@@ -3693,7 +3982,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
         let reply = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"read %s bytes"}]}}\n"#;
-        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\n")).unwrap();
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\necho '{result}'\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config =
             BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
@@ -4146,6 +4436,103 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         }
     }
 
+    /// A stand-in agent that reads its message and prints `lines` (one echo each), then exits.
+    #[cfg(unix)]
+    fn printing_agent(dir: &std::path::Path, tail: &str, lines: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("agent");
+        let body: String = lines.iter().map(|line| format!("echo '{line}'\n")).collect();
+        std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\n{body}{tail}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// One turn of a stand-in agent named `model` (the adapter it gets): its events and the typed failure.
+    #[cfg(unix)]
+    fn one_agent_turn(model: &str, program: &std::path::Path, text: &str) -> (Vec<AgentEvent>, Option<TurnFailure>) {
+        let config = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        let events = one_turn(&mut c, text);
+        (events, c.last_failure())
+    }
+
+    #[cfg(unix)]
+    const CLAUDE_TEXT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half"}]}}"#;
+    #[cfg(unix)]
+    const CLAUDE_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+
+    /// A stream that ends before its terminal result, with a clean exit, didn't finish the turn: the
+    /// text it had said stays, and the turn fails without a retry (its ending is unexplained).
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_exits_cleanly_before_its_result_fails_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "Half")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("without finishing the turn"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, Some(TurnFailure::new(FailureKind::Unknown)));
+    }
+
+    /// The same stream with its terminal result is a finished turn: no error, no failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_with_its_terminal_result_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT, CLAUDE_RESULT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// Plain-text agents have no terminal event: a clean exit is their completion.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_text_agent_that_exits_cleanly_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &["Done."]);
+        let (events, failure) = one_agent_turn("plain-stand-in", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("Done."))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// A turn the person stopped mid-stream ends as stopped, not as one that didn't finish.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_the_person_stopped_gains_no_didnt_finish_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "exec sleep 20\n", &[CLAUDE_TEXT]);
+        let config =
+            BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        c.send("go");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no text: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.stop();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no TurnDone: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text == "Stopped.")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(c.last_failure(), None);
+    }
+
     /// A fake `claude` that prints the turn's `result` line, then hangs well past it (standing in
     /// for a shutdown hook or cleanup step that got stuck after Claude Code's own turn was done).
     #[cfg(unix)]
@@ -4242,6 +4629,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         let none = cli_can_start(None, &stop).unwrap_err();
         assert!(none.message.contains("craft-anything-cli") && none.message.contains("missing"), "{none:?}");
         assert!(none.remediation.as_deref().is_some_and(|r| r.contains("Install the latest")), "{none:?}");
+
+        let nightly = missing_helper_error(true);
+        assert_eq!(nightly.code, ErrorCode::EngineMissing);
+        assert!(nightly.message.contains("Building isn't available in nightly builds yet"), "{nightly:?}");
+        let advice = nightly.remediation.as_deref().unwrap_or_default();
+        assert!(advice.contains("release build") && advice.contains("AppImage") && advice.contains(".deb"), "{nightly:?}");
+        assert!(!advice.to_lowercase().contains("install") && !advice.to_lowercase().contains("reinstall"), "{nightly:?}");
+        assert!(!none.message.contains("nightly"), "{none:?}");
 
         let dir = tempfile::tempdir().unwrap();
         let gone = cli_can_start(Some(&dir.path().join("craft-anything-cli")), &stop).unwrap_err();
@@ -4507,8 +4902,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     /// only `--all-tools`). A flag outside them needs the remote CLI checked first, or an older one
     /// stops the build at its first tool. Of our own variables the remote side gets only
     /// `CRAFT_ANYTHING_AGENT`, which no release up to 0.5.0 reads (R2.8 keeps that open).
+    /// The remote CLI gets `mcp`, the run's mode and `--all-tools`, and the automation roots (`.`, the
+    /// remote server's own folder, for both: rule 18 makes them required). Roots are a new flag, so a
+    /// remote CLI older than them refuses to start; that break is part of rule 18, not a bug to hide.
     #[test]
-    fn a_remote_tool_server_gets_only_flags_every_release_knows() {
+    fn a_remote_tool_server_gets_only_flags_the_current_release_knows() {
         use craft_anything_engine::{TargetKind, target::TargetContext};
         for deep in [false, true] {
             for builder in [false, true] {
@@ -4526,7 +4924,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
                 spec.targets = vec![TargetContext { path: PathBuf::from("/p/original.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
                 let mcp = mcp_for(&spec, true);
                 assert_eq!(mcp.command, "craft-anything-cli", "the remote PATH's");
-                assert!(mcp.args.iter().all(|a| ["mcp", "--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
+                assert_eq!(mcp.args[..5], ["mcp", "--automation-read-root", ".", "--automation-write-root", "."], "{deep} {builder}: {:?}", mcp.args);
+                assert!(mcp.args[5..].iter().all(|a| ["--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
                 assert!(mcp.args.contains(&if deep { "--deep" } else { "--clean-room" }.to_string()), "the run's mode, whatever the remote settings say");
             }
         }

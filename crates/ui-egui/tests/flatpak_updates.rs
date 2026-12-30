@@ -1,4 +1,4 @@
-//! Release and source Flatpaks must allow release checks and host update helpers.
+//! Release and source Flatpaks must allow release checks, and must not reach the host to run commands.
 fn finish_args(manifest: &str) -> Vec<&str> {
     manifest
         .split("finish-args:")
@@ -20,8 +20,12 @@ fn flatpak_update_permissions() {
     let args = manifests.map(finish_args);
     assert_eq!(args[0], args[1], "source and release permissions must agree");
     for permissions in args {
-        for required in ["--share=network", "--talk-name=org.freedesktop.Flatpak", "--filesystem=xdg-data/ArtCraft/versions:ro"] {
+        for required in ["--share=network", "--filesystem=xdg-data/ArtCraft/versions:ro"] {
             assert!(permissions.contains(&required), "missing update permission: {required}");
         }
+        assert!(
+            !permissions.contains(&"--talk-name=org.freedesktop.Flatpak"),
+            "the Flatpak must not talk to org.freedesktop.Flatpak: that runs commands on the host"
+        );
     }
 }

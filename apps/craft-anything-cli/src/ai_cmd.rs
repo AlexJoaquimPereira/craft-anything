@@ -5,7 +5,7 @@ use crate::output::Format;
 use crate::{Cli, Io, fail, make_engine_in, usage};
 use clap::{Args, Subcommand};
 use craft_anything_ai::raw::RawLog;
-use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
+use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKeyState, BackendKind, BackendOptions, Effort};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -322,6 +322,17 @@ fn read_key(context: &crate::Context, key_env: &Option<String>, key_stdin: bool)
     Ok(None)
 }
 
+/// A saved key's state as the CLI reports it: `needs_reentry` is a key saved before destinations
+/// were recorded, or for another address, which no request sends until it is entered again.
+fn key_state_name(state: BackendKeyState) -> &'static str {
+    match state {
+        BackendKeyState::Saved => "saved",
+        BackendKeyState::NeedsReentry => "needs_reentry",
+        BackendKeyState::Unreadable => "unreadable",
+        BackendKeyState::Absent => "absent",
+    }
+}
+
 fn parse_kind(kind: &str) -> Option<BackendKind> {
     serde_json::from_value(json!(kind)).ok()
 }
@@ -340,9 +351,11 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
                 .into_iter()
                 .map(|b| {
                     let has_key = hub.has_key(&b.name);
+                    let key_state = hub.backend_key_state(&b.name).ok().map(key_state_name);
                     let mut v = serde_json::to_value(&b).unwrap_or(Value::Null);
                     if let Some(m) = v.as_object_mut() {
                         m.insert("key_stored".into(), json!(has_key));
+                        m.insert("key_state".into(), json!(key_state));
                     }
                     v
                 })
@@ -424,9 +437,9 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
                     Err(e) => fail(io, &e, f),
                 };
             }
-            match hub.saved_backend_key(name) {
-                Ok(saved) => {
-                    io.emit(&json!({"name": name, "key_saved": saved}), f);
+            match hub.backend_key_state(name) {
+                Ok(state) => {
+                    io.emit(&json!({"name": name, "key_saved": state == BackendKeyState::Saved, "key_state": key_state_name(state)}), f);
                     0
                 }
                 Err(e) => fail(io, &e, f),
@@ -642,6 +655,23 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
     }
 }
 
+/// What a successful reachability probe showed, worded for what it actually checked (the same split
+/// as the probe in `craft_anything_ai`): a coding agent on this computer is only looked up, one behind
+/// SSH only has its host reached, and any other service really answered.
+fn reached_detail(config: &BackendConfig, ms: u64) -> String {
+    let name = &config.name;
+    let remote = config.ssh_host.as_deref().filter(|h| !h.trim().is_empty());
+    match (&config.kind, remote) {
+        (BackendKind::AgentCli, None) => format!(
+            "{name}: its program was found on this computer in {ms} ms. Sign-in and readiness were not checked; `craft-anything-cli ai test {name:?}` checks more."
+        ),
+        (BackendKind::AgentCli | BackendKind::OpenaiCompatible, Some(host)) => format!(
+            "{name}: the SSH connection to {host} succeeded in {ms} ms. The agent or service on that computer was not checked; `craft-anything-cli ai test {name:?}` checks more."
+        ),
+        _ => format!("{name} answered in {ms} ms."),
+    }
+}
+
 /// AI reachability checks for `doctor` (bounded; each configured backend once).
 pub fn doctor_checks(context: &crate::Context) -> Vec<craft_anything_setup::Check> {
     use craft_anything_setup::{Check, CheckStatus};
@@ -651,12 +681,41 @@ pub fn doctor_checks(context: &crate::Context) -> Vec<craft_anything_setup::Chec
     if results.is_empty() {
         return vec![Check::new("ai", CheckStatus::Info, "No AI backend is set up (optional).").fix("Run `craft-anything-cli ai detect`, then `ai add`.")];
     }
+    let backends = hub.backends();
     results
         .into_iter()
         .map(|(name, r)| match r {
-            Ok(ms) => Check::new(format!("ai:{name}"), CheckStatus::Ok, format!("{name} answered in {ms} ms.")),
+            Ok(ms) => {
+                let detail = match backends.iter().find(|b| b.name == name) {
+                    Some(config) => reached_detail(config, ms),
+                    None => format!("{name} was reachable in {ms} ms."),
+                };
+                Check::new(format!("ai:{name}"), CheckStatus::Ok, detail)
+            }
             Err(why) => Check::new(format!("ai:{name}"), CheckStatus::Warn, format!("{name} isn't reachable: {why}"))
-                .fix(format!("Run `craft-anything-cli ai test {name}` for details.")),
+                .fix(format!("Run `craft-anything-cli ai test {name:?}` for details.")),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reached_detail;
+    use craft_anything_ai::{BackendConfig, BackendKind};
+
+    fn config(kind: BackendKind, ssh_host: Option<&str>) -> BackendConfig {
+        BackendConfig { name: "Studio Mac".into(), kind, model: String::new(), base_url: None, ssh_host: ssh_host.map(Into::into), enabled: true }
+    }
+
+    /// A coding agent's probe is only a lookup (or an SSH connection), so its success must not read as
+    /// a working agent; a model service's answer does.
+    #[test]
+    fn a_coding_agent_probe_does_not_claim_the_agent_works() {
+        let local = reached_detail(&config(BackendKind::AgentCli, None), 3);
+        assert!(local.contains("not checked") && local.contains(r#"ai test "Studio Mac""#), "{local}");
+        let remote = reached_detail(&config(BackendKind::AgentCli, Some("studio-mac")), 3);
+        assert!(remote.contains("SSH") && remote.contains("not checked"), "{remote}");
+        assert!(!local.contains("answered") && !remote.contains("answered"), "{local} / {remote}");
+        assert!(reached_detail(&config(BackendKind::Anthropic, None), 3).contains("answered"));
+    }
 }

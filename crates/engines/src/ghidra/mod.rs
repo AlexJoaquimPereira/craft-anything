@@ -585,6 +585,7 @@ fn native_folder_prefix(os: &str, arch: &str) -> Option<&'static str> {
         ("linux", "aarch64") => Some("linux_arm"),
         ("linux", _) => Some("linux_"),
         ("windows", _) => Some("win_"),
+        ("freebsd", _) => Some("freebsd_"),
         _ => None,
     }
 }

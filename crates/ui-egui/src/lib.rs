@@ -40,6 +40,7 @@ pub mod raw_view;
 pub mod report;
 mod requests_ui;
 pub mod schema_form;
+pub mod settings_save;
 pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
@@ -280,14 +281,14 @@ pub enum Done {
     /// check that asked: a result from before a save or another check is stale.
     BackendKeys {
         request: u64,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
     },
     /// A saved-key mutation finished: the refreshed status, the error to report (if any), and the
     /// key that was saved so a matching draft can be cleared.
     BackendKeyResult {
         request: u64,
         name: String,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
         error: Option<String>,
         saved_key: Option<String>,
         forgot: bool,
@@ -424,6 +425,16 @@ pub struct TargetInfo {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: Arc<[u8]>,
+    /// Whether the built-in decoder can read this target's code (native kinds only).
+    pub decoder: bool,
+}
+
+/// The decoder answer cached for this exact open target, if the last snapshot has it. The match
+/// is on id, hash and kind together, never the hash alone: the same bytes can be open twice under
+/// different kinds (an unsupported-architecture ELF, and the same file declared raw x86), and
+/// those two have different answers.
+fn cached_decoder(previous: &[TargetInfo], id: &str, sha256: &str, kind: TargetKind) -> Option<bool> {
+    previous.iter().find(|p| p.id == id && p.sha256 == sha256 && p.kind == kind).map(|p| p.decoder)
 }
 
 /// Cached choices and editable values for one backend/model. Changes save immediately; controls
@@ -515,6 +526,8 @@ pub struct Prefs {
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
 const LEDGER_VIEW_CAP: usize = 300;
+/// How long a failed settings write waits before it is tried again (its error stays on screen meanwhile).
+const SETTINGS_RETRY: Duration = Duration::from_secs(5);
 
 /// Frames that must have been shown before [`CraftApp::after_first_frames`] runs its callback.
 const FIRST_FRAMES: u32 = 2;
@@ -689,10 +702,10 @@ pub struct CraftApp {
     /// Which asset providers have a key set up, by provider id (`None` until checked; the keys
     /// themselves never come into the app).
     pub asset_keys: Option<std::collections::BTreeMap<String, bool>>,
-    /// Which API backends have a key saved in the app, by backend name (`None` until checked; the
+    /// Each API backend's saved-key state in the app, by backend name (`None` until checked; the
     /// keys themselves never come into the app). `backend_keys_request` drops a result from before
     /// a save or a newer check.
-    pub backend_keys: Option<std::collections::BTreeMap<String, bool>>,
+    pub backend_keys: Option<std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>>,
     backend_keys_request: u64,
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.
@@ -722,9 +735,8 @@ pub struct CraftApp {
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
-    /// When to write the settings to disk: a moment after the last change, so typing a path
-    /// saves once, not once per letter.
-    save_due: Option<Instant>,
+    /// What is still to be written to config.toml, and when (see [`settings_save::SettingsSaves`]).
+    saves: settings_save::SettingsSaves,
     /// The save being written (one at a time; a change meanwhile saves again after it).
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
@@ -905,7 +917,7 @@ impl CraftApp {
             background_done: false,
             toast_error_revision: 0,
             settings_dirty: false,
-            save_due: None,
+            saves: settings_save::SettingsSaves::default(),
             saving: None,
             creating: None,
             signing_in: None,
@@ -1116,6 +1128,7 @@ impl CraftApp {
     /// Mark settings changed: they are pushed into the session and saved on a worker.
     pub fn settings_changed(&mut self) {
         self.settings_dirty = true;
+        self.saves.change();
     }
 
     /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
@@ -1148,19 +1161,19 @@ impl CraftApp {
             self.settings_dirty = false;
             self.view_dirty = true;
             if self.persist {
-                self.save_due = Some(Instant::now() + QUIET);
+                self.saves.schedule(Instant::now() + QUIET);
             }
         }
-        let Some(due) = self.save_due.filter(|_| self.saving.is_none()) else { return };
+        let Some(due) = self.saves.due().filter(|_| self.saving.is_none()) else { return };
         let wait = due.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
         }
-        self.save_due = None;
+        let covers = self.saves.take_due();
         let engine = self.engine.clone();
         // What's in the session when it runs, so the newest settings are the ones written.
-        self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
+        let job = self.jobs.spawn("Save settings", false, move |_| {
             // The session is let go before saving: the save may wait (a bounded time) for another
             // process's save of config.toml. An older snapshot can't undo a later model selection:
             // a save writes only the fields this copy changed since it was last saved.
@@ -1172,7 +1185,9 @@ impl CraftApp {
             snapshot.save().map_err(|e| settings_ui::settings_not_saved(&e))?;
             engine.session().settings.saved_by(&before, &snapshot);
             Ok(Done::Nothing)
-        }));
+        });
+        self.saves.started(job, covers);
+        self.saving = Some(job);
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -1214,6 +1229,7 @@ impl CraftApp {
             return;
         }
         let Some(s) = self.engine.try_session() else { return };
+        let previous = &self.view.targets;
         let targets = s
             .targets()
             .map(|t| TargetInfo {
@@ -1223,6 +1239,9 @@ impl CraftApp {
                 path: t.target.path.clone(),
                 sha256: t.target.sha256.clone(),
                 bytes: t.target.bytes.clone(),
+                // Parsing the image to learn this is done once per open target, not per refresh.
+                decoder: cached_decoder(previous, &t.target.id, &t.target.sha256, t.target.kind)
+                    .unwrap_or_else(|| craft_anything_engine::tools::native_common::decoder_supported(&t.target)),
             })
             .collect();
         let project_root = s.project.as_ref().map(|p| p.root.clone());
@@ -1329,7 +1348,7 @@ impl CraftApp {
                     && chat
                     && params.get("path").is_none()
                     && params.get("target_id").is_none()
-                    && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
+                    && (matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview") || chat::is_local_tool(&id))
             } else {
                 false
             };
@@ -1447,7 +1466,10 @@ impl CraftApp {
                 self.open_url = url;
             }
             ("project_play", Ok(v)) if v["already_running"].as_bool() == Some(true) => self.toast(tr("It's already open."), false),
-            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
+            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => {
+                let (text, is_error) = pins::quit_at_once(&v);
+                self.toast(text, is_error);
+            }
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
             (
@@ -1693,6 +1715,15 @@ impl CraftApp {
         if let Some(tool) = self.first_look_tool() {
             self.run_tool_with(tool, json!({}), Route::Chat { intro: intro.to_string(), cta }, Consent::NotAsked, detach_workspace);
         }
+    }
+
+    /// Without an AI: `question` (shown as the person's message) is answered by the built-in `tool`
+    /// on the active target, as a proof card. It never runs the first look, which it would repeat
+    /// (#3397).
+    pub fn ask_local(&mut self, question: &str, tool: &str) {
+        self.state.chat.push(ChatItem::User(question.to_string()));
+        let intro = tr("There's no AI brain set up yet, so here's what the built-in engines found:");
+        self.run_tool_with(tool, json!({}), Route::Chat { intro, cta: true }, Consent::NotAsked, true);
     }
 
     /// Load the current rail list if it hasn't been.
@@ -2129,8 +2160,10 @@ impl CraftApp {
             );
             let Some(h) = picked else { return Ok(Done::Wrote { what: "report".into(), path: None }) };
             let path = h.path().to_path_buf();
-            // Written by the core_report_save tool, as any other client would.
-            let params = json!({"path": path.display().to_string(), "text": md});
+            // Written by the core_report_save tool, as any other client would. The person picked this
+            // file in the save dialog, so it may replace an existing one; the tool still refuses an open
+            // target or a file in the project folder, and that refusal comes back here as the job's error.
+            let params = json!({"path": path.display().to_string(), "text": md, "overwrite": true});
             engine.call("core_report_save", params, CallOptions::new(Caller::Ui)).map_err(|e| e.message)?;
             Ok(Done::Wrote { what: "report".into(), path: Some(path) })
         });
@@ -2209,6 +2242,8 @@ impl CraftApp {
         }
         if self.saving == Some(job) {
             self.saving = None;
+            // A failed write stays pending and is retried; a write that worked clears only the changes it covered.
+            self.saves.finished(job, done.result.is_ok(), Instant::now() + SETTINGS_RETRY);
         }
         if self.creating == Some(job) {
             self.creating = None;
@@ -2775,7 +2810,7 @@ impl CraftApp {
             && self.ending.is_empty()
             && !self.conversation.as_ref().is_some_and(|c| c.is_busy())
             && !self.settings_dirty
-            && self.save_due.is_none()
+            && self.saves.due().is_none()
             && self.saving.is_none()
             && self.signing_in.is_none()
             && self.creating.is_none()
@@ -3133,7 +3168,7 @@ impl eframe::App for CraftApp {
         }
         craft_anything_engine::tools::deep::stop_analyses(std::time::Duration::from_secs(12));
         // A change not written yet (or one being written as the window closed) is written now.
-        if self.persist && (self.settings_dirty || self.save_due.is_some() || self.saving.is_some()) {
+        if self.persist && (self.settings_dirty || self.saves.pending()) {
             let snapshot = self.engine.try_session().map(|mut session| {
                 session.label("Save settings on exit");
                 // AI changes belong to the session; keep the app's other pending edits.
@@ -3664,6 +3699,31 @@ mod backend_snapshot_tests {
             app.state.chat
         );
         assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })));
+
+        // 3c. A no-AI local question (`ask_local`) detaches A too, and gets the same "Open something
+        //     first" guidance as the first look, not an error card, since its target vanished.
+        attach();
+        app.state.chat.clear();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        let chat_before = app.chat_jobs.len();
+        app.ask_local("What readable text is inside?", "native_strings_browse");
+        let local_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        assert!(!local_jobs.is_empty(), "ask_local spawned a chat job");
+        drain_jobs(&mut app, &local_jobs);
+        assert!(engine.session().project.is_none(), "ask_local detached build workspace A");
+        assert!(
+            matches!(app.state.chat.first(), Some(ChatItem::User(q)) if q == "What readable text is inside?"),
+            "the question is shown as the person's message: {:?}",
+            app.state.chat
+        );
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("Open something first"))),
+            "a detached local question guides the user to open something first: {:?}",
+            app.state.chat
+        );
+        assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })), "{:?}", app.state.chat);
 
         // 4. "A game's files": each GameFiles action re-attaches A first, drains its own job(s),
         //    and asserts A was detached and its tool was not journaled into A.
@@ -4258,5 +4318,26 @@ mod notice_tests {
         }
         assert!(!app.busy(), "nothing else is going on");
         assert!(delay <= Duration::from_secs(1), "{delay:?}");
+    }
+}
+
+#[cfg(test)]
+mod target_info_tests {
+    use super::*;
+
+    fn info(id: &str, kind: TargetKind, decoder: bool) -> TargetInfo {
+        TargetInfo { id: id.into(), name: "app".into(), kind, path: "app".into(), sha256: "same-bytes".into(), bytes: Arc::from([]), decoder }
+    }
+
+    /// The same bytes open as an unsupported ELF and as raw x86 keep their own decoder answers:
+    /// neither inherits the other's from the snapshot cache (#3397).
+    #[test]
+    fn the_decoder_cache_never_crosses_between_kinds_of_the_same_bytes() {
+        let previous = vec![info("t_elf", TargetKind::Elf, false), info("t_raw", TargetKind::RawBinary, true)];
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::Elf), Some(false));
+        assert_eq!(cached_decoder(&previous, "t_raw", "same-bytes", TargetKind::RawBinary), Some(true));
+        // A reopened target (new id, or same id under another kind) is worked out afresh.
+        assert_eq!(cached_decoder(&previous, "t_new", "same-bytes", TargetKind::Elf), None);
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::RawBinary), None);
     }
 }

@@ -1104,6 +1104,9 @@ fn a_public_download_on_macos_has_no_decompiler_until_it_is_built() {
     assert!(has_decompiler_for(d.path(), "mac_"), "`gradlew buildNatives` puts it under build/os");
     install_with(d.path(), &["build", "os", "linux_arm_64"], "decompile");
     assert!(linux("aarch64"));
+
+    install_with(d.path(), &["os", "freebsd_x86_64"], "decompile");
+    assert!(has_decompiler_for(d.path(), native_folder_prefix("freebsd", "x86_64").unwrap()));
 }
 
 #[test]

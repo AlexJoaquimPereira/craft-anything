@@ -3449,8 +3449,13 @@ mod picking_up_a_build {
     #[test]
     fn a_paused_new_api_conversation_is_carried_on() {
         let call = json!({"tool_calls": [{"index": 0, "id": "list-1", "type": "function", "function": {"name": "build_files_list", "arguments": "{}"}}]});
-        let (b, ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        let (b, mut ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        // The previous build finished and was awaiting its check when the fresh message arrived:
+        // this turn clears that in memory, and recording the new conversation must not restore it.
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
         assert_eq!(run_api_builder(&b, &ws, true), (false, true));
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "a paused builder turn is not awaiting check");
         let kept = transcript_of(&ws);
         assert!(kept.contains("list-1") && !kept.contains("THE OLD TALK"), "the new conversation is kept: {kept}");
         assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "it has started, so the next run doesn't start another");
@@ -5286,11 +5291,12 @@ fn a_contended_turn_end_refresh_retries_until_it_publishes() {
     let contender = engine.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let hook_calls = calls.clone();
-    refresh_investigation_with(&engine, &ws, move || {
+    let outcome = refresh_investigation_with(&engine, &ws, move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) < 8 {
             let _ = contender.session().project_mut();
         }
     });
+    assert_eq!(outcome, InvestigationRefresh::Published);
     assert_eq!(calls.load(Ordering::SeqCst), 9, "the refresh retries past the first eight refusals");
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown), "the turn-end refresh publishes before returning");
 }
@@ -5495,7 +5501,8 @@ fn a_leaving_refresh_past_its_deadline_leaves_findings_for_later() {
     let mut pending = None;
     refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), || {});
     assert!(w.engine.session().unknown(&unknown.id).is_none(), "a leaving refresh past its deadline leaves the finding on disk");
-    refresh_investigation(&engine, &ws, &CancelToken::default());
+    let mut pending = None;
+    assert_eq!(refresh_investigation(&engine, &ws, &mut pending, &CancelToken::default()), InvestigationRefresh::Published);
     assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
 }
 
@@ -5519,11 +5526,12 @@ fn a_contended_turn_end_refresh_honors_its_deadline_and_cancellation() {
     let hook_calls = calls.clone();
     let contender = engine.clone();
     let started = Instant::now();
-    refresh_investigation_until(&engine, &ws, Instant::now() + Duration::from_millis(35), None, move || {
+    let mut pending = None;
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_millis(35), None, move || {
         hook_calls.fetch_add(1, Ordering::SeqCst);
         let _ = contender.session().project_mut();
     });
-    assert!(calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
     assert!(started.elapsed() < Duration::from_secs(1), "the turn-end refresh waited past its deadline");
     assert!(w.engine.session().unknown(&unknown.id).is_none());
 
@@ -5533,15 +5541,191 @@ fn a_contended_turn_end_refresh_honors_its_deadline_and_cancellation() {
     let hook_calls = calls.clone();
     let contender = engine.clone();
     let started = Instant::now();
-    refresh_investigation_until(&engine, &ws, Instant::now() + Duration::from_secs(30), Some(&stop), move || {
+    let mut pending = None;
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_secs(30), Some(&stop), move || {
         if hook_calls.fetch_add(1, Ordering::SeqCst) == 1 {
             stop_hook.cancel();
         }
         let _ = contender.session().project_mut();
     });
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the refresh stops after cancellation");
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(w.engine.session().unknown(&unknown.id).is_none());
+}
+
+/// A snapshot prepared before the turn ended still applies after its deadline when the session
+/// is free, instead of being dropped because the clock passed.
+#[test]
+fn a_pending_turn_end_refresh_is_applied_after_its_deadline() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved before turn end", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let seed = Box::new(engine.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+    let mut pending = Some(PendingRefresh { engine: engine.clone(), seed, prepared });
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now(), None, || {});
+    assert_eq!(outcome, InvestigationRefresh::Published);
+    assert!(pending.is_none());
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A busy session retains the turn-end snapshot and the deferred finisher publishes it once the
+/// session is free, without reading the project again.
+#[test]
+fn a_busy_turn_end_refresh_hands_off_its_pending_snapshot() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved before turn end", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let seed = Box::new(engine.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut pending = Some(PendingRefresh { engine: engine.clone(), seed, prepared });
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_millis(35), None, || {});
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
+    assert!(pending.is_some(), "the prepared snapshot stays pending while the session is busy");
+
+    let handle = defer_investigation_refresh_until(&engine, ws.investigation_dir(), pending.take(), Wake::default(), Instant::now() + Duration::from_secs(5))
+        .expect("the deferred refresh starts");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    handle.join().unwrap();
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A deferred turn-end refresh that runs past its bound stops while the session stays busy and
+/// leaves the saved findings on disk.
+#[test]
+fn a_deferred_turn_end_refresh_stops_at_its_deadline_while_busy() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while deferred", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    let handle = defer_investigation_refresh_until(&engine, ws.investigation_dir(), None, Wake::default(), Instant::now() + Duration::from_millis(35))
+        .expect("the deferred refresh starts");
+    handle.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "the deferred refresh waited past its deadline");
+    assert!(engine.try_session().is_none(), "the session is still held");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(engine.session().unknown(&unknown.id).is_none());
+}
+
+/// A deferred refresh never publishes to a project that replaced the one it was started for.
+#[test]
+fn a_deferred_turn_end_refresh_leaves_a_successor_project_alone() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let d = tempfile::tempdir().unwrap();
+    let first = Project::create(&d.path().join("first.cany"), "First", Purpose::default()).unwrap();
+    let second = Project::create(&d.path().join("second.cany"), "Second", Purpose::default()).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::Session::isolated(d.path())));
+    engine.open_project(first.clone()).unwrap();
+    engine.open_project(second.clone()).unwrap();
+    let handle = defer_investigation_refresh_until(&engine, first.root.clone(), None, Wake::default(), Instant::now() + Duration::from_secs(5))
+        .expect("the deferred refresh starts");
+    handle.join().unwrap();
+    assert_eq!(engine.session().project_root(), Some(second.root));
+}
+
+/// A TurnDone with the session busy returns promptly and hands the refresh to the deferred
+/// finisher, which publishes once the holder releases the app session.
+#[test]
+fn a_turn_done_publishes_a_deferred_refresh_after_a_busy_session_clears() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    struct EndsTurn;
+    impl Conversation for EndsTurn {
+        fn send(&mut self, _: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            vec![AgentEvent::TurnDone {
+                backend: "test".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved by the last turn", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    w.converse_turn(&mut ws, &mut EndsTurn, "Carry on", false, false).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "TurnDone waited past its bounded refresh");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && engine.try_session().is_none_or(|session| session.unknown(&unknown.id).is_none()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown), "the deferred refresh updated the desktop");
 }
 
 /// A prepared refresh for one engine's session is not swapped into a different shown engine
@@ -5675,6 +5859,29 @@ fn decompiling_once_is_remembered_by_the_project() {
     assert!(ws.manifest.decompiled, "the decompile is seen by its MCP name");
     ws.save().unwrap();
     assert!(Workspace::open(&ws.root).unwrap().manifest.decompiled, "a later run reads it from craft.json");
+}
+
+/// A spending raise allowed mid-turn reloads the saved manifest: a decompile this turn did
+/// (in memory only until a save) and the awaiting-check flag it cleared survive the reload,
+/// in memory and on disk, beside the raised limit.
+#[test]
+fn a_mid_turn_spending_raise_keeps_the_decompile_and_cleared_check_flag() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.build_budget_usd = Some(10.0)).unwrap();
+    ws.manifest.awaiting_check = true;
+    ws.save().unwrap();
+    // This turn cleared the flag before the builder started and decompiled during it;
+    // neither is saved yet when the held request is allowed and the limit raised.
+    ws.manifest.awaiting_check = false;
+    ws.manifest.decompiled = true;
+    Worker::raise_limit(&mut ws, 10.0, 20.0).unwrap();
+    assert!(ws.manifest.decompiled, "the decompile survives in memory");
+    assert!(!ws.manifest.awaiting_check, "the cleared flag is not restored");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.build_budget_usd, Some(20.0), "the raise is saved");
+    assert!(saved.decompiled, "the decompile is saved with the raise");
+    assert!(!saved.awaiting_check, "the cleared flag is saved with the raise");
 }
 
 /// A builder on an API model that asks for consent: a Build tool, then a plugin's tool.
