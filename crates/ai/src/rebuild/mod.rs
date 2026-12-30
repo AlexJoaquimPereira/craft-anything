@@ -2753,6 +2753,8 @@ fn refresh_investigation_until(
                 if session.apply_project_refresh(pending_refresh.prepared, &pending_refresh.seed) {
                     return InvestigationRefresh::Published;
                 }
+                // Do not hold the session guard through the retry sleep.
+                drop(session);
                 refusals += 1;
                 if refusals == 8 {
                     log::warn!("The investigation refresh is still contended; retrying outside the session lock.");
