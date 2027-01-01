@@ -5229,6 +5229,7 @@ Owner: open · Status: in progress
       (`web_page_show`, `web_page_screenshot_take`, walkthroughs…, through `Browser::resolve` in
       `web_common.rs`) still default to the first page the browser lists, so they can read its
       new-tab page as #3151's capture did: default them to the tab the site was opened in
+      — claimed: AlexJoaquimPereira, branch bugfix/r3.13-default-study-tab
 
 ---
 
