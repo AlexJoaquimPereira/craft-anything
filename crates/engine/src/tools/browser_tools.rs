@@ -268,7 +268,7 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
     // In the person's own browser only the study tab is listed, not their other tabs.
-    let ours = |t: &&Value| browser.tab.as_deref().is_none_or(|id| t.get("id").and_then(Value::as_str) == Some(id));
+    let ours = |t: &&Value| browser.own_tab.as_deref().is_none_or(|id| t.get("id").and_then(Value::as_str) == Some(id));
     let rows: Vec<Value> = targets.iter().filter(ours).take(2000).map(target_row).collect();
     let pages = rows.iter().filter(|r| r["type"] == "page").count();
     let summary = format!("{} target(s) at {} ({} page(s)); {} {}.", rows.len(), browser.endpoint.origin, pages, browser.product, browser.version);
@@ -2323,7 +2323,7 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), launch, p.headless, p.no_sandbox, &dl)?;
     // Blocking downloads applies to the whole browser and outlasts the run: in the person's own
     // browser it would block their other tabs' downloads too.
-    if browser.tab.is_some() && p.capture.events.contains(&EventFamily::Downloads) {
+    if browser.own_tab.is_some() && p.capture.events.contains(&EventFamily::Downloads) {
         return Err(ToolError::invalid("downloads can't be recorded in your own browser: blocking them there would block your other tabs' downloads too")
             .with_remediation("Leave downloads out of capture.events, or study the site in a private browser (web_site_open without cdp_endpoint)."));
     }

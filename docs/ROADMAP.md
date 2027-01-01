@@ -5225,10 +5225,16 @@ Owner: open · Status: in progress
       the browser's own (a non-http(s) address, or Edge's or Chrome's new-tab page on the web) is
       refused with words that say so; a site that redirected elsewhere is still captured
       — claimed: tanish2k09, branch bugfix/r3.13-capture-the-page-that-was-opened
-- [ ] The other browser tools that look at the site `web_site_open` opened in the private browser
+- [x] The other browser tools that look at the site `web_site_open` opened in the private browser
       (`web_page_show`, `web_page_screenshot_take`, walkthroughs…, through `Browser::resolve` in
       `web_common.rs`) still default to the first page the browser lists, so they can read its
-      new-tab page as #3151's capture did: default them to the tab the site was opened in
+      new-tab page as #3151's capture did: default them to the tab the site was opened in. Done:
+      `Browser::resolve` now carries the private browser's opened study tab separately from the
+      person's own-browser restriction, so registered browser tools default to it; an explicit
+      `target_id` still selects another available tab in a private browser, page listing there
+      stays unfiltered, a recorded study tab that has closed returns NotFound with reopen guidance
+      instead of selecting another page, and a standalone endpoint or a browser with no recorded
+      tab keeps the first-page default
       — claimed: AlexJoaquimPereira, branch bugfix/r3.13-default-study-tab
 
 ---

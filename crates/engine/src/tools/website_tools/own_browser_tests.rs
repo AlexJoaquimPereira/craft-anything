@@ -192,6 +192,20 @@ fn the_persons_other_tabs_are_out_of_reach() {
     assert!(s.tabs_connected.iter().all(|t| t == "NEW1"), "the person's tab was read: {:?}", s.tabs_connected);
 }
 
+/// With no target_id, browser tools use the study tab in the person's browser, not their own
+/// first-listed tab.
+#[test]
+fn browser_tools_default_to_the_study_tab_in_the_persons_browser() {
+    let (endpoint, seen) = own_browser();
+    let e = engine();
+    call(&e, "web_site_open", json!({"url": "https://app.test/home", "cdp_endpoint": endpoint, "settle_ms": 0, "timeout_secs": 20})).unwrap();
+    seen.lock().unwrap().tabs_connected.clear();
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10})).unwrap();
+    assert_eq!(shown["result"]["origin"], "about:blank", "{shown}");
+    let connected = seen.lock().unwrap().tabs_connected.clone();
+    assert_eq!(connected, ["NEW1"], "the person's own tab was read: {connected:?}");
+}
+
 /// A close the browser refuses leaves the study open, so trying again closes the tab.
 #[test]
 fn a_study_tab_that_wont_close_can_be_closed_again() {

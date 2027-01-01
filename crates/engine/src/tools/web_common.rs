@@ -77,9 +77,12 @@ pub struct Browser {
     /// The `User-Agent` from `/json/version` (empty when unknown); names the runtime.
     pub user_agent: String,
     pub launched: bool,
-    /// The tab browser tools look at when none is named: the study tab `web_site_open` opened in
-    /// the person's own browser, so their other tabs aren't read. `None`: the first page.
-    pub tab: Option<String>,
+    /// The study tab in the person's own browser, when attached to it: only this tab may be read
+    /// or listed, and browser-wide policies (such as blocking downloads) are refused. `None` in
+    /// our private browser or at a standalone endpoint.
+    pub own_tab: Option<String>,
+    /// The tab `web_site_open` loaded in our private browser. With no study tab, use the first page.
+    private_study_tab: Option<String>,
     // The process is dropped before the profile so its supervisor is asked to stop it first.
     #[allow(dead_code)]
     _proc: Option<RunningProcess>,
@@ -204,7 +207,8 @@ impl Browser {
             version: version.into(),
             user_agent: String::new(),
             launched: false,
-            tab: None,
+            own_tab: None,
+            private_study_tab: None,
             _proc: None,
             _profile: None,
             _watch: None,
@@ -222,7 +226,8 @@ impl Browser {
                 user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
                 endpoint,
                 launched: false,
-                tab: None,
+                own_tab: None,
+                private_study_tab: None,
                 _proc: None,
                 _profile: None,
                 _watch: None,
@@ -232,7 +237,11 @@ impl Browser {
         if let Some(site) = ctx.session.ext.get::<super::website_tools::SiteBrowser>()
             && cdp::json_version(&site.endpoint, dl).is_ok()
         {
-            return Ok(Browser { tab: site.own_tab.clone(), ..Browser::attached(&site.endpoint, &site.product, &site.version) });
+            return Ok(Browser {
+                own_tab: site.own_tab.clone(),
+                private_study_tab: site.private_study_tab(),
+                ..Browser::attached(&site.endpoint, &site.product, &site.version)
+            });
         }
         if !opts.allow_launch {
             return Err(engine_missing("no endpoint was given"));
@@ -312,7 +321,8 @@ impl Browser {
             user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
             endpoint,
             launched: true,
-            tab: None,
+            own_tab: None,
+            private_study_tab: None,
             _watch: craft_anything_platform::end_with_this_process(&proc, profile.as_ref().map(|p| p.0.as_path())),
             _proc: Some(proc),
             _profile: profile,
@@ -356,7 +366,8 @@ impl Browser {
             user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
             endpoint,
             launched: true,
-            tab: None,
+            own_tab: None,
+            private_study_tab: None,
             _watch: craft_anything_platform::end_with_this_process(&proc, Some(&profile.0)),
             _proc: Some(proc),
             _profile: Some(profile),
@@ -450,13 +461,23 @@ impl Browser {
     /// The page a browser tool works on: `target_id`, else the study tab, else the first page. In
     /// the person's own browser only the study tab: another of their tabs is refused, never read.
     pub fn page_target<'a>(&self, targets: &'a [Value], target_id: Option<&str>) -> Result<&'a Value, ToolError> {
-        if let (Some(tab), Some(id)) = (self.tab.as_deref(), target_id)
-            && id != tab
-        {
-            return Err(ToolError::invalid(format!("{id:?} is another tab of your own browser; only the study tab is looked at"))
-                .with_remediation("Leave out target_id to use the study tab, or close the study with web_site_close first."));
+        if let Some(tab) = self.own_tab.as_deref() {
+            if let Some(id) = target_id
+                && id != tab
+            {
+                return Err(ToolError::invalid(format!("{id:?} is another tab of your own browser; only the study tab is looked at"))
+                    .with_remediation("Leave out target_id to use the study tab, or close the study with web_site_close first."));
+            }
+            return pick_target(targets, Some(tab), Some("page"));
         }
-        pick_target(targets, target_id.or(self.tab.as_deref()), Some("page"))
+        if target_id.is_none()
+            && let Some(tab) = self.private_study_tab.as_deref()
+        {
+            return pick_target(targets, Some(tab), Some("page")).map_err(|_| {
+                ToolError::new(ErrorCode::NotFound, "The tab the website was opened in has closed.").with_remediation("Open the site again with web_site_open.")
+            });
+        }
+        pick_target(targets, target_id, Some("page"))
     }
 }
 
@@ -1448,7 +1469,8 @@ mod tests {
             version: String::new(),
             user_agent: String::new(),
             launched: true,
-            tab: None,
+            own_tab: None,
+            private_study_tab: None,
             _proc: None,
             _profile: Some(super::BrowserProfile(profile.clone())),
             _watch: None,

@@ -135,6 +135,11 @@ impl SiteBrowser {
     fn handle(&self) -> Browser {
         Browser::attached(&self.endpoint, &self.product, &self.version)
     }
+
+    /// The tab `web_site_open` loaded in our private browser, if it has started navigation.
+    pub(super) fn private_study_tab(&self) -> Option<String> {
+        self.shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tab.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -518,7 +523,7 @@ fn site_target<'a>(site: &SiteBrowser, targets: &'a [Value], opening: bool) -> R
     if site.own_tab.is_some() {
         return web_common::pick_target(targets, site.own_tab.as_deref(), Some("page"));
     }
-    let Some(id) = site.shown.lock().ok().and_then(|s| s.tab.clone()) else {
+    let Some(id) = site.private_study_tab() else {
         return web_common::pick_target(targets, None, Some("page"));
     };
     match targets.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id.as_str())) {

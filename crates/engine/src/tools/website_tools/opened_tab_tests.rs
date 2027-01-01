@@ -171,6 +171,126 @@ fn a_new_tab_page_listed_first_is_not_what_is_captured() {
     assert!(!t.connected.contains(&"NTP".to_string()), "the new-tab page was read: {:?}", t.connected);
 }
 
+/// Browser tools that resolve the session's private study browser look at the tab `web_site_open`
+/// loaded the site in, not a new-tab page the browser lists first (#3151 follow-up). The
+/// new-tab page comes first in the list and has its own address, so picking it shows up in the
+/// result and in the target connected to.
+#[test]
+fn a_new_tab_listed_first_is_not_what_browser_tools_read() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    {
+        let mut t = tabs.lock().unwrap();
+        t.listed.insert(0, ("NTP".into(), "edge://newtab/".into()));
+        t.connected.clear();
+    }
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10})).unwrap();
+    assert_eq!(shown["result"]["origin"], "https://site.test/", "{shown}");
+    let connected = tabs.lock().unwrap().connected.clone();
+    assert!(connected.contains(&"TAB1".to_string()), "the study tab wasn't read: {connected:?}");
+    assert!(!connected.contains(&"NTP".to_string()), "the new-tab page was read: {connected:?}");
+}
+
+/// The screenshot tool resolves the same default tab, not the new-tab page listed first.
+#[test]
+fn a_screenshot_reads_the_opened_tab_not_a_new_tab_listed_first() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    {
+        let mut t = tabs.lock().unwrap();
+        t.listed.insert(0, ("NTP".into(), "edge://newtab/".into()));
+        t.connected.clear();
+    }
+    let shot = call(&e, "web_page_screenshot_take", json!({})).unwrap();
+    assert_eq!(shot["result"]["origin"], "https://site.test/", "{shot}");
+    let connected = tabs.lock().unwrap().connected.clone();
+    assert!(connected.contains(&"TAB1".to_string()), "the study tab wasn't read: {connected:?}");
+    assert!(!connected.contains(&"NTP".to_string()), "the new-tab page was read: {connected:?}");
+}
+
+/// In the private browser an explicit target_id still selects another listed tab.
+#[test]
+fn an_explicit_target_in_a_private_browser_is_still_used() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    {
+        let mut t = tabs.lock().unwrap();
+        t.listed.insert(0, ("NTP".into(), "edge://newtab/".into()));
+        t.connected.clear();
+    }
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10, "target_id": "NTP"})).unwrap();
+    assert_eq!(shown["result"]["origin"], "edge://newtab/", "{shown}");
+    let connected = tabs.lock().unwrap().connected.clone();
+    assert_eq!(connected, ["NTP"], "{connected:?}");
+}
+
+/// The private browser's page listing stays unfiltered: every listed target is still shown.
+#[test]
+fn a_private_browsers_pages_are_still_all_listed() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    tabs.lock().unwrap().listed.insert(0, ("NTP".into(), "edge://newtab/".into()));
+    let listed = call(&e, "web_pages_list", json!({})).unwrap();
+    let ids: Vec<&str> = listed["result"]["targets"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(ids, ["NTP", "TAB1"], "{listed}");
+}
+
+/// A recorded study tab that has closed is reported as closed; an unrelated listed page is never
+/// connected instead.
+#[test]
+fn a_closed_recorded_tab_never_falls_back_to_another_page() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    {
+        let mut t = tabs.lock().unwrap();
+        t.listed = vec![("NTP".into(), "edge://newtab/".into())];
+        t.connected.clear();
+    }
+    for (tool, params) in [("web_page_show", json!({"watch_ms": 10})), ("web_page_screenshot_take", json!({}))] {
+        let err = call(&e, tool, params).unwrap_err();
+        assert_eq!(err.code, craft_anything_evidence::ErrorCode::NotFound, "{tool}: {err:?}");
+        assert!(err.message.contains("has closed"), "{tool}: {err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("web_site_open")), "{tool}: {err:?}");
+        let connected = tabs.lock().unwrap().connected.clone();
+        assert!(connected.is_empty(), "{tool}: connected to {connected:?}");
+    }
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10, "target_id": "NTP"})).unwrap();
+    assert_eq!(shown["result"]["origin"], "edge://newtab/", "{shown}");
+    assert_eq!(tabs.lock().unwrap().connected, ["NTP"]);
+}
+
+/// Before a site is opened the private browser has no recorded study tab, so browser tools keep
+/// the first-page default.
+#[test]
+fn a_private_browser_with_no_recorded_tab_uses_the_first_page() {
+    let (e, tabs) = private_browser();
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10})).unwrap();
+    assert_eq!(shown["result"]["origin"], "about:blank", "{shown}");
+    let connected = tabs.lock().unwrap().connected.clone();
+    assert_eq!(connected, ["TAB1"], "{connected:?}");
+}
+
+/// A browser tool given an explicit endpoint is standalone and keeps its first-page default, even
+/// when the session studied a site at that endpoint.
+#[test]
+fn an_explicit_endpoint_keeps_the_first_page_default() {
+    let (e, tabs) = private_browser();
+    open(&e, "https://site.test/");
+    let endpoint = {
+        let s = e.session();
+        s.ext.get::<SiteBrowser>().expect("the study browser is in the session").endpoint.origin.clone()
+    };
+    {
+        let mut t = tabs.lock().unwrap();
+        t.listed.insert(0, ("NTP".into(), "edge://newtab/".into()));
+        t.connected.clear();
+    }
+    let shown = call(&e, "web_page_show", json!({"watch_ms": 10, "cdp_endpoint": endpoint})).unwrap();
+    assert_eq!(shown["result"]["origin"], "edge://newtab/", "{shown}");
+    let connected = tabs.lock().unwrap().connected.clone();
+    assert_eq!(connected, ["NTP"], "{connected:?}");
+}
+
 /// A tab that shows a page of the browser's own, internal or loaded from the web, is refused with
 /// words that say so, and nothing is written.
 #[test]
